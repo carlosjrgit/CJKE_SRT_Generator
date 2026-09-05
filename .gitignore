@@ -1,0 +1,78 @@
+# Ambientes virtuais
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Python Cache & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Diretório de dados e checkpoints locais
+.system_generated/
+*.log
+*.tmp
+temp/
+jobs/
+models/
+scratch/
+
+# Arquivos de mídia grandes e testes locais (vídeos e áudio)
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.flv
+*.wmv
+*.webm
+*.m4v
+*.wav
+*.mp3
+*.aac
+*.flac
+*.m4a
+*.ogg
+*.opus
+
+# Legendas e dumps gerados de depuração
+*.srt
+*.vtt
+*.ass
+*.jsonl
+*_debug.json
+*_segments.json
+
+# Segredos, variáveis de ambiente e credenciais
+.env
+.env.*
+!.env.example
+secrets.*
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Distribuição / Build (executáveis locais e pacotes)
+dist/
+build/
+*.egg-info/
+*.egg
+
+# Arquivos de IDE e Sistema Operacional
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

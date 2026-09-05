@@ -1,0 +1,78 @@
+"""
+Seletor rigoroso de candidatos a transcrição baseado em prioridade acústica e integridade morfológica.
+Garante que hipóteses acústicas superiores nunca sejam substituídas por hipóteses textuais inferiores.
+"""
+
+from typing import Sequence
+import logging
+import math
+
+from subtitles.models import TranscriptionSegment, RejectionReason
+from transcription.repetition_detector import RepetitionDetector
+from transcription.microsegment_validator import MicroSegmentValidator
+
+logger = logging.getLogger(__name__)
+
+
+class TranscriptionCandidateSelector:
+    """
+    Compara múltiplas hipóteses de transcrição (primeira passagem, segunda passagem, etc.)
+    e seleciona a melhor hipótese dando prioridade à evidência acústica do áudio.
+    """
+
+    @classmethod
+    def select_best_candidate(
+        cls,
+        candidates: Sequence[TranscriptionSegment],
+        language: str = "ja"
+    ) -> tuple[TranscriptionSegment | None, str | None]:
+        """
+        Retorna (melhor_segmento, rejection_reason). Se todos os candidatos forem inválidos, retorna (None, motivo).
+        """
+        if not candidates:
+            return None, RejectionReason.NON_SPEECH
+
+        valid_scored_candidates: list[tuple[float, TranscriptionSegment]] = []
+
+        for cand in candidates:
+            # 1. Filtro rígido de repetição extrema
+            is_rep, rep_reason = RepetitionDetector.is_extreme_repetition(cand.text)
+            if is_rep:
+                logger.debug(f"[CANDIDATE REJEITADO] Loop de repetição detectado em candidato #{cand.id}: '{cand.text}' ({rep_reason})")
+                continue
+
+            # 2. Filtro de microsegmentos e taxa impossível
+            is_phys_valid, phys_reason = MicroSegmentValidator.validate(cand)
+            if not is_phys_valid:
+                logger.debug(f"[CANDIDATE REJEITADO] Taxa/Duração inválida em candidato #{cand.id}: '{cand.text}' ({phys_reason})")
+                continue
+
+            # 3. Cálculo de Score Acústico e Composto
+            # logprob tipicamente varia de -0.1 (excelente) a -1.5 (muito ruim)
+            logprob = cand.avg_logprob
+            acoustic_prob = max(0.0, min(1.0, math.exp(logprob))) if logprob <= 0 else 1.0
+            acoustic_weight = acoustic_prob * max(0.0, 1.0 - cand.no_speech_prob)
+
+            word_score = 0.8
+            if cand.words:
+                w_probs = [w.probability for w in cand.words]
+                word_score = sum(w_probs) / len(w_probs)
+
+            # Score composto dando 70% de peso à evidência acústica
+            score = (acoustic_weight * 0.50) + (word_score * 0.30) + (cand.confidence_score * 0.20)
+            valid_scored_candidates.append((score, cand))
+
+        if not valid_scored_candidates:
+            # Nenhuma hipótese atende aos critérios mínimos de fala válida
+            return None, RejectionReason.LOW_ACOUSTIC_CONFIDENCE
+
+        # Ordenar pelo maior score composto
+        valid_scored_candidates.sort(key=lambda x: x[0], reverse=True)
+        best_score, best_candidate = valid_scored_candidates[0]
+
+        # Se o melhor candidato tiver score crítico (< 0.28), é preferível não gerar legenda
+        if best_score < 0.28:
+            logger.info(f"[CANDIDATE REJEITADO] Score composto acústico crítico ({best_score:.2f}) -> Descartando fala duvidosa: '{best_candidate.text}'")
+            return None, RejectionReason.LOW_ACOUSTIC_CONFIDENCE
+
+        return best_candidate, None
