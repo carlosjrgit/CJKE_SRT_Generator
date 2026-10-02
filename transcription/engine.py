@@ -14,6 +14,15 @@ from subtitles.models import TranscriptionSegment, WordTiming
 logger = logging.getLogger(__name__)
 
 
+# Prompts iniciais orientadores para condicionar Whisper a pontuação e fala natural
+DEFAULT_INITIAL_PROMPTS: dict[str, str] = {
+    "ja": "「会話の文字起こしです。句読点（、。）を適切に含め、自然な話し言葉や方言も正確に記録します。」",
+    "zh": "“你好，今天天气真好，我们一起出发吧！”",
+    "ko": "\"안녕하세요, 오늘 날씨가 참 좋네요.\"",
+    "en": "Hello, how are you doing today? Let's get started.",
+}
+
+
 class WhisperEngine:
     """Carrega o modelo Whisper e executa transcrições de alta fidelidade."""
 
@@ -23,9 +32,12 @@ class WhisperEngine:
         device: str | None = None,
         compute_type: str | None = None,
         cpu_threads: int | None = None,
+        secondary_model_size_or_path: str | None = None,
     ):
         self.model_size_or_path = model_size_or_path
+        self.secondary_model_size_or_path = secondary_model_size_or_path
         self._model = None
+        self._secondary_model = None
         self.hardware_info: HardwareInfo = HardwareDetector.detect()
 
         self.device = device or self.hardware_info.device
@@ -129,10 +141,12 @@ class WhisperEngine:
         audio_data: np.ndarray,
         language: str,
         initial_prompt: str | None = None,
+        acoustic_profile=None,
+        hotwords: str | None = None,
     ) -> list[TranscriptionSegment]:
         """
         Transcreve um array de áudio float32 a 16kHz mono.
-        Força explicitamente o idioma selecionado e extrai word timestamps.
+        Força explicitamente o idioma selecionado, extrai word timestamps e aplica VAD adaptativo.
         """
         if self._model is None:
             self.load_model()
@@ -140,27 +154,54 @@ class WhisperEngine:
         if len(audio_data) == 0:
             return []
 
-        # Parâmetros de VAD do Silero
+        from core.config import FEATURE_FLAGS, AUDIO_CONFIG
+        from subtitles.models import ConfidenceLevel
+
+        # Parâmetros de VAD Adaptativo baseados no perfil acústico
+        if FEATURE_FLAGS.use_adaptive_vad and acoustic_profile is not None:
+            vad_thresh = acoustic_profile.suggested_vad_threshold
+            speech_pad = acoustic_profile.suggested_speech_pad_ms
+        else:
+            vad_thresh = AUDIO_CONFIG.vad_threshold
+            speech_pad = AUDIO_CONFIG.speech_pad_ms
+
         vad_parameters = {
-            "threshold": AUDIO_CONFIG.vad_threshold,
+            "threshold": vad_thresh,
             "min_silence_duration_ms": AUDIO_CONFIG.min_silence_duration_ms,
-            "speech_pad_ms": AUDIO_CONFIG.speech_pad_ms,
+            "speech_pad_ms": speech_pad,
         }
 
+        # Compor prompt inicial orientador com prompt customizado (se fornecido)
+        base_prompt = DEFAULT_INITIAL_PROMPTS.get(language, "")
+        if initial_prompt:
+            effective_prompt = f"{base_prompt} {initial_prompt}".strip() if base_prompt else initial_prompt
+        else:
+            effective_prompt = base_prompt if base_prompt else None
+
+        condition_on_prev = getattr(FEATURE_FLAGS, "condition_on_previous_text", False)
+
         try:
+            transcribe_kwargs = {
+                "language": language,
+                "task": "transcribe",
+                "word_timestamps": True,
+                "condition_on_previous_text": condition_on_prev,
+                "vad_filter": True,
+                "vad_parameters": vad_parameters,
+                "beam_size": 5,
+                "best_of": 5,
+                "temperature": [0.0, 0.2, 0.4, 0.6, 0.8],
+                "repetition_penalty": 1.0,
+                "no_repeat_ngram_size": 0,
+                "hallucination_silence_threshold": 0.8,
+                "initial_prompt": effective_prompt,
+            }
+            if hotwords:
+                transcribe_kwargs["hotwords"] = hotwords
+
             segments_generator, info = self._model.transcribe(
                 audio_data,
-                language=language,
-                task="transcribe",
-                word_timestamps=True,
-                condition_on_previous_text=False,  # Essencial para evitar alucinações em cascata
-                vad_filter=True,
-                vad_parameters=vad_parameters,
-                beam_size=5,
-                best_of=5,
-                repetition_penalty=1.2,           # Penalidade anti-loop
-                no_repeat_ngram_size=3,           # Previne n-gramas repetidos
-                initial_prompt=initial_prompt,
+                **transcribe_kwargs
             )
 
             result_segments: list[TranscriptionSegment] = []
@@ -184,46 +225,52 @@ class WhisperEngine:
                     no_speech_prob=float(getattr(s, "no_speech_prob", 0.0)),
                     avg_logprob=float(getattr(s, "avg_logprob", 0.0)),
                     compression_ratio=float(getattr(s, "compression_ratio", 1.0)),
+                    origin="FIRST_PASS",
                 )
 
                 # 1. Filtro imediato de Repetição Extrema (loops tipo ららら, うぅぅ, あ〜〜)
                 from transcription.repetition_detector import RepetitionDetector
-                is_rep, rep_reason = RepetitionDetector.is_extreme_repetition(raw_seg.text)
+                is_rep, rep_reason = RepetitionDetector.is_extreme_repetition(raw_seg.final_text)
                 if is_rep:
-                    logger.debug(f"[ASR GUARD] Segmento repetitivo descartado: '{raw_seg.text}' ({rep_reason})")
+                    logger.debug(f"[ASR GUARD] Segmento repetitivo descartado: '{raw_seg.final_text}' ({rep_reason})")
                     continue
 
                 # 2. Filtro de Microsegmentos e taxa impossível
                 from transcription.microsegment_validator import MicroSegmentValidator
-                is_phys_valid, phys_reason = MicroSegmentValidator.validate(raw_seg)
+                is_phys_valid, phys_reason = MicroSegmentValidator.validate(raw_seg, language=language)
                 if not is_phys_valid:
-                    logger.debug(f"[ASR GUARD] Microsegmento/Taxa inválida descartada: '{raw_seg.text}' ({phys_reason})")
+                    logger.debug(f"[ASR GUARD] Microsegmento/Taxa inválida descartada: '{raw_seg.final_text}' ({phys_reason})")
                     continue
 
-                # 3. SpeechGate: Verificar se o trecho contém fala linguística
+                # 3. SpeechGate adaptativo: Verificar se o trecho contém fala linguística
                 from transcription.speech_gate import SpeechGate, GateDecision
                 local_start_idx = int(max(0.0, raw_seg.start) * AUDIO_CONFIG.sample_rate)
                 local_end_idx = int(min(len(audio_data), raw_seg.end * AUDIO_CONFIG.sample_rate))
                 audio_slice = audio_data[local_start_idx:local_end_idx] if local_end_idx > local_start_idx else None
+                noise_floor = acoustic_profile.noise_floor_rms if acoustic_profile is not None else None
 
-                if SpeechGate.evaluate(raw_seg, audio_slice) == GateDecision.NON_SPEECH:
-                    logger.debug(f"[ASR GUARD] Vocalização não-léxica descartada pelo SpeechGate: '{raw_seg.text}'")
+                gate_decision = SpeechGate.evaluate(raw_seg, audio_slice, noise_floor_rms=noise_floor)
+                if gate_decision == GateDecision.NON_SPEECH:
+                    logger.debug(f"[ASR GUARD] Vocalização não-léxica descartada pelo SpeechGate: '{raw_seg.final_text}'")
                     continue
+                elif gate_decision == GateDecision.UNCERTAIN:
+                    raw_seg.confidence_level = ConfidenceLevel.UNCERTAIN
+                    raw_seg.is_suspicious = True
+                    raw_seg.suspicion_reasons.append("Acusticamente incerto no SpeechGate")
 
                 # 4. Análise de Confiança multi-métrica
                 from transcription.confidence import ConfidenceAnalyzer
                 evaluated_seg = ConfidenceAnalyzer.evaluate_segment(raw_seg, language=language)
                 result_segments.append(evaluated_seg)
 
-            # Filtragem de Alucinações
+            # Filtragem de Alucinações clássicas
             from transcription.hallucination_detector import HallucinationDetector
             filtered_segments = HallucinationDetector.filter_hallucinations(result_segments, language=language)
 
-            # Retranscrição de Segunda Passagem (seletiva para trechos suspeitos)
-            from core.config import FEATURE_FLAGS
+            # 5. Retranscrição de Segunda Passagem (seletiva para trechos suspeitos)
             if FEATURE_FLAGS.use_second_pass:
                 from transcription.retry_decoder import RetryDecoder
-                refined_segments = RetryDecoder.refine_segments(
+                filtered_segments = RetryDecoder.refine_segments(
                     engine=self,
                     audio_chunk_data=audio_data,
                     segments=filtered_segments,
@@ -231,7 +278,29 @@ class WhisperEngine:
                     language=language,
                     context_prompt=initial_prompt,
                 )
-                return refined_segments
+
+            # 6. Passagem de Recuperação de Cobertura (Coverage Recovery Pass)
+            if FEATURE_FLAGS.use_coverage_recovery:
+                from transcription.coverage_map import SpeechCoverageMap
+                from transcription.recovery import MissingSpeechRecoveryPass
+                noise_floor_val = acoustic_profile.noise_floor_rms if acoustic_profile is not None else 0.002
+                gaps = SpeechCoverageMap.find_uncovered_speech_gaps(
+                    audio_data=audio_data,
+                    segments=filtered_segments,
+                    chunk_start_sec=0.0,
+                    noise_floor_rms=noise_floor_val,
+                )
+                if gaps:
+                    recovered = MissingSpeechRecoveryPass.recover_gaps(
+                        engine=self,
+                        audio_chunk_data=audio_data,
+                        gaps=gaps,
+                        chunk_start_sec=0.0,
+                        language=language,
+                    )
+                    if recovered:
+                        filtered_segments.extend(recovered)
+                        filtered_segments.sort(key=lambda s: s.start)
 
             return filtered_segments
 

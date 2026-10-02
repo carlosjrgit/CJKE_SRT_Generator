@@ -58,13 +58,16 @@ Design System Dark/Flat com a logo oficial **CJR DOOM** em moldura de alto contr
 * **Resiliência e Recuperação de Falhas:**
   * **Fast Fingerprint:** Identificador criptográfico instantâneo (< 50ms) baseado em metadados, cabeçalho e rodapé do vídeo.
   * **Checkpoints JSONL:** Salvamento transacional bloco a bloco. Se o computador for desligado, o progresso anterior é recuperado automaticamente ao reabrir o vídeo.
-* **Pipeline Anti-Alucinação Multicamadas:**
-  * Silero VAD integrado com speech padding.
-  * SpeechGate: Portão de energia acústica RMS e descarte de ruídos vocais não-léxicos.
-  * MicroSegmentValidator: Validação física de taxa máxima de caracteres por segundo.
-  * ConfidenceAnalyzer: Score multi-métrica (logprob, no_speech, word probabilities).
-  * RetryDecoder: Segunda passagem acústica seletiva para trechos com confiança intermediária.
-  * HallucinationDetector: Listas negras de créditos/alucinações típicas categorizadas por idioma.
+* **Pipeline Adaptativo de Alta Fidelidade ASR (37 Diretrizes de Precisão):**
+  * **Adaptive Audio Analysis:** Estimativa em streaming de RMS global, piso de ruído (*noise floor* - p10) e dynamic range sem carregar vídeos inteiros na RAM.
+  * **Adaptive VAD & SpeechGate Classificador:** Calibração dinâmica de limiares do VAD Silero (0.25 a 0.55). Eliminação de guilhotinas com limiares absolutos fixos de RMS. Classificação em `SPEECH`, `UNCERTAIN` e `NON_SPEECH`, exigindo evidência estatística forte combinada para descarte.
+  * **First Pass (Recall):** Primeira passagem orientada a recall máximo, capturando falas sutis, sussurros e respostas ultracurtas (`うん`, `え？`, `はい`, `何？`, `そう`, `マジ？`, `ほんま？`).
+  * **Coverage Map & Missing Speech Recovery Pass:** Mapeamento de lacunas temporais (*gaps*) não transcritas com energia acima do piso de ruído. Retranscrição cirúrgica com `vad_filter=False` e padding acústico contextual (350ms) para recuperar falas que o VAD cortou.
+  * **Retry Pass Seletivo:** Segunda passagem com beam search ampliado e `vad_filter=False` em janelas suspeitas recortadas para evitar repetir o mesmo erro de corte.
+  * **Candidate Selection:** Comparação multi-hipótese (1ª passagem, Retry, Recovery) dando 70% de peso à evidência acústica, impedindo invenções sem respaldo fonético.
+  * **Preservação de Dialetos e Kansai-ben:** Preservação estrita de expressões (`ほんま`, `やん`, `へん`, `せやな`, `あかん`, `めっちゃ`), onomatopeias e partículas sem conversão forçada para japonês formal de Tóquio.
+  * **Prompt Inicial Neutro:** Substituição de prompts engessados com nomes fictícios por orientação neutra de fala natural e pontuação adequada.
+  * **Garantia de reviewed_text no SRT:** Mapeamento não-destrutivo de metadados (`dataclasses.replace`) e garantia de que `seg.final_text` seja a fonte textual final em todos os blocos de legenda do SRT.
 * **Aceleração por Hardware:**
   * Detecção automática de GPU NVIDIA (CUDA) com precisão otimizada (`float16` ou `int8_float32`).
   * Fallback automático e transparente para CPU (`int8`) sem travar a aplicação.

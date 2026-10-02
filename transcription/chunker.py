@@ -2,7 +2,7 @@
 Orquestrador de blocos temporais (ChunkManager) e mapeamento de offsets absolutos.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
 import logging
 
@@ -82,6 +82,7 @@ class ChunkManager:
         """
         Aplica o offset absoluto de tempo (chunk_start_sec) aos timestamps locais
         retornados pelo Whisper para garantir precisão cronológica em relação ao vídeo completo.
+        Preserva 100% dos metadados originais (confidence, scores, reviewed_text, suspicion, origin, etc.).
         """
         abs_segments: list[TranscriptionSegment] = []
 
@@ -98,15 +99,22 @@ class ChunkManager:
                     probability=w.probability
                 ))
 
-            abs_segments.append(TranscriptionSegment(
-                id=seg.id,
+            # Mapear recursivamente hipóteses alternativas se existirem
+            abs_alts: list[TranscriptionSegment] = []
+            if seg.alternative_hypotheses:
+                abs_alts = ChunkManager.map_to_absolute_segments(
+                    seg.alternative_hypotheses,
+                    chunk_start_sec
+                )
+
+            # Preserva integralmente todos os metadados existentes sem recriação manual destrutiva
+            abs_seg = replace(
+                seg,
                 start=abs_start,
                 end=abs_end,
-                text=seg.text,
                 words=abs_words,
-                no_speech_prob=seg.no_speech_prob,
-                avg_logprob=seg.avg_logprob,
-                compression_ratio=seg.compression_ratio
-            ))
+                alternative_hypotheses=abs_alts
+            )
+            abs_segments.append(abs_seg)
 
         return abs_segments

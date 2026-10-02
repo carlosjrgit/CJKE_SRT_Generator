@@ -36,15 +36,15 @@ class TranscriptionCandidateSelector:
 
         for cand in candidates:
             # 1. Filtro rígido de repetição extrema
-            is_rep, rep_reason = RepetitionDetector.is_extreme_repetition(cand.text)
+            is_rep, rep_reason = RepetitionDetector.is_extreme_repetition(cand.final_text)
             if is_rep:
-                logger.debug(f"[CANDIDATE REJEITADO] Loop de repetição detectado em candidato #{cand.id}: '{cand.text}' ({rep_reason})")
+                logger.debug(f"[CANDIDATE REJEITADO] Loop de repetição detectado em candidato #{cand.id}: '{cand.final_text}' ({rep_reason})")
                 continue
 
             # 2. Filtro de microsegmentos e taxa impossível
-            is_phys_valid, phys_reason = MicroSegmentValidator.validate(cand)
+            is_phys_valid, phys_reason = MicroSegmentValidator.validate(cand, language=language)
             if not is_phys_valid:
-                logger.debug(f"[CANDIDATE REJEITADO] Taxa/Duração inválida em candidato #{cand.id}: '{cand.text}' ({phys_reason})")
+                logger.debug(f"[CANDIDATE REJEITADO] Taxa/Duração inválida em candidato #{cand.id}: '{cand.final_text}' ({phys_reason})")
                 continue
 
             # 3. Cálculo de Score Acústico e Composto

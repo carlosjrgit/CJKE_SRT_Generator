@@ -29,8 +29,10 @@ NON_LEXICAL_VOCALIZATION_PATTERNS = [
 
 class SpeechGate:
     """
-    Avalia a probabilidade de um segmento conter fala linguística legítima antes de permitir
-    que ele prossiga para retranscrições ou revisão contextual.
+    Avalia a probabilidade de um segmento conter fala linguística legítima.
+    Classifica como SPEECH, UNCERTAIN ou NON_SPEECH com base em evidência combinada
+    (energia relativa ao piso de ruído, confiança estatística e morfologia),
+    sem jamais descartar falas baixas por um único limiar arbitrário de RMS.
     """
 
     @classmethod
@@ -38,41 +40,65 @@ class SpeechGate:
         cls,
         segment: TranscriptionSegment,
         audio_slice: np.ndarray | None = None,
-        sample_rate: int = 16000
+        sample_rate: int = 16000,
+        noise_floor_rms: float | None = None,
     ) -> str:
         """
-        Retorna GateDecision: SPEECH, NON_SPEECH ou UNCERTAIN.
+        Retorna GateDecision: SPEECH, UNCERTAIN ou NON_SPEECH.
+        NON_SPEECH definitivo exige evidência forte combinada.
         """
-        text = segment.text.strip()
+        text = segment.final_text.strip()
         if not text:
             return GateDecision.NON_SPEECH
 
-        # 1. Checagem de energia acústica RMS se o áudio estiver disponível
+        # 1. Checagem de energia acústica RMS relativa
+        local_rms = 0.0
         if audio_slice is not None and len(audio_slice) > 0:
-            rms = float(np.sqrt(np.mean(audio_slice**2)))
-            if rms < 0.002:
-                logger.debug(f"[SPEECH GATE] Energia RMS quase nula ({rms:.5f}) -> NON_SPEECH")
-                return GateDecision.NON_SPEECH
+            local_rms = float(np.sqrt(np.mean(audio_slice**2)))
+            segment.acoustic_score = local_rms
 
-        # 2. Descarte de vocalizações não-léxicas (gemidos, respirações, suspiros)
+        # Definir piso de ruído de referência
+        floor_ref = noise_floor_rms if (noise_floor_rms is not None and noise_floor_rms > 0) else 0.001
+
+        # 2. Descarte de vocalizações puramente não-léxicas (gemidos, respirações, suspiros sem palavras)
+        # Se houver qualquer palavra real misturada (kanji, palavras lexicais ou partículas com verbo), preservar!
         if not FEATURE_FLAGS.include_non_lexical_vocalizations:
             for pat in NON_LEXICAL_VOCALIZATION_PATTERNS:
                 if re.match(pat, text):
-                    # Se for apenas som vocal sem morfemas de fala e tiver duração curta ou confiança não-perfeita
-                    if segment.confidence_score < 0.90 or segment.no_speech_prob > 0.15 or segment.duration < 1.5:
-                        logger.info(f"[SPEECH GATE] Vocalização não-léxica descartada: '{text}'")
+                    # Se for puramente ruído vocal sem qualquer palavra léxica real
+                    # E apresentar baixa evidência de fala estruturada
+                    if segment.confidence_score < 0.85 or segment.no_speech_prob > 0.30 or segment.duration < 1.0:
+                        logger.info(f"[SPEECH GATE] Vocalização pura não-léxica descartada: '{text}'")
                         return GateDecision.NON_SPEECH
+                    else:
+                        # Dúvida razoável: manter como UNCERTAIN para reavaliação
+                        return GateDecision.UNCERTAIN
 
-        # 3. Combinação de no_speech_prob e avg_logprob do Whisper
-        if segment.no_speech_prob > 0.45 and segment.avg_logprob < -0.75:
+        # 3. Evidência estatística forte combinada para NON_SPEECH
+        # Nunca descarta apenas por RMS baixo! Exige que o Whisper também aponte ausência de fala e logprob ruim
+        is_acoustically_silent = (audio_slice is not None and len(audio_slice) > 0 and local_rms < (floor_ref * 0.8))
+        
+        if is_acoustically_silent and segment.no_speech_prob > 0.60 and segment.avg_logprob < -1.0:
             logger.info(
-                f"[SPEECH GATE] Alta probabilidade de silêncio (no_speech={segment.no_speech_prob:.2f}, "
+                f"[SPEECH GATE] Evidência forte de ausência de fala (RMS={local_rms:.5f}, "
+                f"no_speech={segment.no_speech_prob:.2f}, logprob={segment.avg_logprob:.2f}) -> NON_SPEECH"
+            )
+            return GateDecision.NON_SPEECH
+
+        if segment.no_speech_prob > 0.70 and segment.avg_logprob < -1.10:
+            logger.info(
+                f"[SPEECH GATE] Alta probabilidade estatística de ruído/silêncio (no_speech={segment.no_speech_prob:.2f}, "
                 f"logprob={segment.avg_logprob:.2f}) -> NON_SPEECH"
             )
             return GateDecision.NON_SPEECH
 
-        if segment.no_speech_prob < 0.20 and segment.avg_logprob > -0.50:
+        # 4. Evidência positiva de fala clara
+        if segment.no_speech_prob < 0.25 and segment.avg_logprob > -0.55:
             return GateDecision.SPEECH
 
-        # Casos de dúvida razoável
+        # 5. Se o RMS for audível em relação ao piso e logprob for aceitável
+        if audio_slice is not None and len(audio_slice) > 0 and local_rms > (floor_ref * 1.5) and segment.avg_logprob > -0.80:
+            return GateDecision.SPEECH
+
+        # Em caso de dúvida, manter como UNCERTAIN para que possa passar por retry e validações
         return GateDecision.UNCERTAIN

@@ -91,6 +91,18 @@ class TranscriptionWorker(QThread):
             if total_duration <= 0.0:
                 raise GeradorSRTError("Duração do vídeo não pôde ser determinada.")
 
+            # 1b. Perfil acústico adaptativo (noise floor, dynamic range, calibração do VAD)
+            from core.config import FEATURE_FLAGS
+            acoustic_profile = None
+            if FEATURE_FLAGS.use_adaptive_audio_profile:
+                self.stage_changed.emit("Analisando perfil acústico e piso de ruído...")
+                from media.acoustic_profile import AcousticProfileAnalyzer
+                acoustic_profile = AcousticProfileAnalyzer.analyze_file_sampled(
+                    video_path=self.video_path,
+                    total_duration_sec=total_duration,
+                    audio_track_index=self.audio_track_index,
+                )
+
             # 2. Fingerprint instantâneo
             self.stage_changed.emit("Verificando integridade e checkpoints...")
             fingerprint = VideoFingerprint.calculate(self.video_path, total_duration)
@@ -162,10 +174,14 @@ class TranscriptionWorker(QThread):
                     audio_track_index=self.audio_track_index,
                 )
 
-                # Se houver áudio no chunk, transcrever
+                # Se houver áudio no chunk, transcrever adaptativamente
                 if len(pcm_audio) > 0:
-                    local_segments = engine.transcribe_chunk(pcm_audio, language=self.language_code)
-                    # Mapear para timestamps absolutos
+                    local_segments = engine.transcribe_chunk(
+                        pcm_audio,
+                        language=self.language_code,
+                        acoustic_profile=acoustic_profile
+                    )
+                    # Mapear para timestamps absolutos preservando todos os metadados
                     abs_segments = ChunkManager.map_to_absolute_segments(local_segments, chunk.start_sec)
                 else:
                     abs_segments = []
@@ -257,7 +273,7 @@ class TranscriptionWorker(QThread):
                 is_rep, _ = RepetitionDetector.is_extreme_repetition(txt)
                 if is_rep:
                     continue
-                is_valid_phys, _ = MicroSegmentValidator.validate(seg)
+                is_valid_phys, _ = MicroSegmentValidator.validate(seg, language=self.language_code)
                 if not is_valid_phys:
                     continue
                 final_clean_segments.append(seg)
@@ -273,7 +289,7 @@ class TranscriptionWorker(QThread):
             final_path = SRTWriter.write(subtitle_blocks, srt_output_path, overwrite=True)
 
             if FEATURE_FLAGS.debug_dump_json:
-                SRTWriter.write_debug_reports(final_clean_segments, srt_output_path)
+                SRTWriter.write_debug_reports(final_clean_segments, srt_output_path, total_duration_sec=total_duration)
 
             # 15. Marcar checkpoint como concluído
             checkpoint_mgr.mark_completed(fingerprint)

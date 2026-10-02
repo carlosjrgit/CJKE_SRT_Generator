@@ -42,6 +42,7 @@ class AudioExtractor:
             return np.empty(0, dtype=np.float32)
 
         # Fast input seeking com precisão milimétrica de amostra (-accurate_seek)
+        # Filtro passa-altas de 80Hz corta rumble de graves, estalos de microfone e ruído mecânico
         cmd = [
             "ffmpeg",
             "-v", "error",
@@ -51,6 +52,7 @@ class AudioExtractor:
             "-i", str(path),
             "-vn",
             "-map", f"0:a:{audio_track_index}",
+            "-af", "highpass=f=80",
             "-ac", str(AUDIO_CONFIG.channels),
             "-ar", str(sample_rate),
             "-f", "s16le",

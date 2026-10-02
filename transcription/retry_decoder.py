@@ -64,9 +64,10 @@ class RetryDecoder:
             if HallucinationDetector.is_hallucination(seg, language=language):
                 continue
 
-            # Calcular janela de áudio local dentro do chunk
-            local_start_sec = max(0.0, (seg.start - chunk_start_sec) - 0.15)
-            local_end_sec = min(len(audio_chunk_data) / sample_rate, (seg.end - chunk_start_sec) + 0.15)
+            # Calcular janela de áudio local dentro do chunk com padding acústico configurável
+            padding_sec = getattr(AUDIO_CONFIG, "retry_padding_sec", 0.30)
+            local_start_sec = max(0.0, (seg.start - chunk_start_sec) - padding_sec)
+            local_end_sec = min(len(audio_chunk_data) / sample_rate, (seg.end - chunk_start_sec) + padding_sec)
 
             start_sample = int(local_start_sec * sample_rate)
             end_sample = int(local_end_sec * sample_rate)
@@ -76,47 +77,42 @@ class RetryDecoder:
             from transcription.speech_gate import SpeechGate, GateDecision
             gate_decision = SpeechGate.evaluate(seg, slice_audio, sample_rate=sample_rate)
             if gate_decision == GateDecision.NON_SPEECH:
-                logger.info(f"[SPEECH GATE] Segmento #{seg.id} classificado como NON_SPEECH. Descartando sem retry: '{seg.text}'")
+                logger.info(f"[SPEECH GATE] Segmento #{seg.id} classificado como NON_SPEECH. Descartando sem retry: '{seg.final_text}'")
                 continue
 
-            if len(slice_audio) < int(0.35 * sample_rate):
+            if len(slice_audio) < int(0.25 * sample_rate):
                 # Áudio muito curto
-                if seg.confidence_score >= 0.65:
+                if seg.confidence_score >= 0.55:
                     refined.append(seg)
                 continue
 
             logger.info(
                 f"[RETRY ASR] Retranscrevendo segmento suspeito #{seg.id} "
-                f"[{seg.start:.2f}s - {seg.end:.2f}s] (Confiança: {seg.confidence_score:.2f}): '{seg.text}'"
+                f"[{seg.start:.2f}s - {seg.end:.2f}s] (Confiança: {seg.confidence_score:.2f}): '{seg.final_text}'"
             )
 
             try:
-                # 2ª Passagem: Parâmetros controlados e anti-loop
-                vad_params = {
-                    "threshold": max(0.40, AUDIO_CONFIG.vad_threshold - 0.05),
-                    "min_silence_duration_ms": 350,
-                    "speech_pad_ms": 250,
-                }
-
+                # 2ª Passagem: Parâmetros controlados.
+                # Como a janela já foi selecionada previamente como fala suspeita,
+                # usamos vad_filter=False para não reaplicar o corte do VAD que truncou a fala original.
                 retry_generator, _ = engine._model.transcribe(
                     slice_audio,
                     language=language,
                     task="transcribe",
                     word_timestamps=True,
                     condition_on_previous_text=False,  # Sem contaminação de contexto em cascata
-                    vad_filter=True,
-                    vad_parameters=vad_params,
+                    vad_filter=False,                 # Evita repetir o mesmo corte errôneo do VAD
                     beam_size=6,
                     best_of=6,
-                    repetition_penalty=1.2,           # Penalização contra loops
-                    no_repeat_ngram_size=3,           # Bloqueio de repetição de 3-gramas
+                    repetition_penalty=1.0,           # Neutro para permitir reduplicações válidas
+                    no_repeat_ngram_size=0,           # 0 = desativado (sem bloqueio de repetições naturais)
                     temperature=[0.0, 0.2],           # Temperaturas determinísticas estritas
                     initial_prompt=None,              # Prompt limpo para não forçar alucinação
                 )
 
                 retry_results = list(retry_generator)
                 if not retry_results:
-                    if seg.confidence_score >= 0.50:
+                    if seg.confidence_score >= 0.45:
                         refined.append(seg)
                     continue
 
@@ -152,6 +148,7 @@ class RetryDecoder:
                     no_speech_prob=float(getattr(retry_results[0], "no_speech_prob", 0.0)),
                     avg_logprob=float(getattr(retry_results[0], "avg_logprob", seg.avg_logprob)),
                     compression_ratio=float(getattr(retry_results[0], "compression_ratio", 1.0)),
+                    origin="RETRY",
                 )
                 alt_seg = ConfidenceAnalyzer.evaluate_segment(alt_seg, language=language)
 

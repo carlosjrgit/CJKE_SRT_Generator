@@ -99,12 +99,17 @@ class AudioProcessingConfig:
     min_silence_duration_ms: int = 400
     speech_pad_ms: int = 400
     vad_threshold: float = 0.45
+    retry_padding_sec: float = 0.30
+    adaptive_vad_min: float = 0.25
+    adaptive_vad_max: float = 0.55
 
 
 @dataclass
 class PipelineFeatureFlags:
     """Feature flags modulares para controle das camadas da pipeline."""
     use_vad: bool = True
+    use_adaptive_audio_profile: bool = True
+    use_adaptive_vad: bool = True
     use_speech_gate: bool = True
     use_repetition_guard: bool = True
     use_microsegment_guard: bool = True
@@ -113,6 +118,11 @@ class PipelineFeatureFlags:
     include_non_lexical_vocalizations: bool = False  # False = descarta gemidos/ruídos vocais sem fala
     use_confidence_analysis: bool = True
     use_second_pass: bool = True
+    use_coverage_recovery: bool = True
+    use_secondary_precision_model: bool = False
+    secondary_model_name: str = "large-v3"
+    condition_on_previous_text: bool = False
+    quality_preset: str = "balanced"  # "fast", "balanced", "max_precision"
     use_japanese_validation: bool = True
     use_local_llm: bool = True
     use_whisperx: bool = False

@@ -69,6 +69,7 @@ class ConfidenceLevel:
     MEDIUM = "MEDIUM"
     LOW = "LOW"
     VERY_LOW = "VERY_LOW"
+    UNCERTAIN = "UNCERTAIN"
 
 
 class RejectionReason:
@@ -105,6 +106,7 @@ class TranscriptionSegment:
     is_rejected: bool = False
     rejection_reason: str | None = None
     acoustic_score: float = 1.0
+    origin: str = "FIRST_PASS"  # "FIRST_PASS", "RETRY", "RECOVERY", "LLM_REVIEW"
 
     @property
     def duration(self) -> float:
@@ -137,6 +139,7 @@ class TranscriptionSegment:
             "is_rejected": self.is_rejected,
             "rejection_reason": self.rejection_reason,
             "acoustic_score": self.acoustic_score,
+            "origin": self.origin,
         }
 
     @classmethod
@@ -166,6 +169,7 @@ class TranscriptionSegment:
             is_rejected=bool(data.get("is_rejected", False)),
             rejection_reason=data.get("rejection_reason"),
             acoustic_score=float(data.get("acoustic_score", 1.0)),
+            origin=str(data.get("origin", "FIRST_PASS")),
         )
 
 
