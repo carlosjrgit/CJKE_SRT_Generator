@@ -62,10 +62,10 @@ class MicroSegmentValidator:
                 )
                 return False, RejectionReason.MICRO_SEGMENT
 
-        # 5. Alta taxa de compressão associada a baixa confiança
-        if segment.compression_ratio > 2.6 and segment.confidence_score < 0.65:
+        # 5. Alta taxa de compressão associada a baixa confiança (apenas para textos longos de alucinação cíclica)
+        if len(clean_text) > 15 and segment.compression_ratio > 2.6 and segment.confidence_score < 0.65:
             logger.warning(
-                f"[GUARD REJEIÇÃO] Segmento com taxa de compressão anômala ({segment.compression_ratio:.2f}): '{clean_text}'"
+                f"[GUARD REJEIÇÃO] Segmento longo com taxa de compressão anômala ({segment.compression_ratio:.2f}): '{clean_text}'"
             )
             return False, RejectionReason.HIGH_COMPRESSION_RATIO
 

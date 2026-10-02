@@ -157,7 +157,8 @@ class WhisperEngine:
         from core.config import FEATURE_FLAGS, AUDIO_CONFIG
         from subtitles.models import ConfidenceLevel
 
-        # Parâmetros de VAD Adaptativo baseados no perfil acústico
+        # Parâmetros de VAD Adaptativo baseados no perfil acústico (apenas se use_vad estiver ativo)
+        use_vad = getattr(FEATURE_FLAGS, "use_vad", False)
         if FEATURE_FLAGS.use_adaptive_vad and acoustic_profile is not None:
             vad_thresh = acoustic_profile.suggested_vad_threshold
             speech_pad = acoustic_profile.suggested_speech_pad_ms
@@ -166,9 +167,9 @@ class WhisperEngine:
             speech_pad = AUDIO_CONFIG.speech_pad_ms
 
         vad_parameters = {
-            "threshold": vad_thresh,
+            "threshold": max(0.12, min(0.30, vad_thresh)),
             "min_silence_duration_ms": AUDIO_CONFIG.min_silence_duration_ms,
-            "speech_pad_ms": speech_pad,
+            "speech_pad_ms": max(450, speech_pad),
         }
 
         # Compor prompt inicial orientador com prompt customizado (se fornecido)
@@ -186,8 +187,8 @@ class WhisperEngine:
                 "task": "transcribe",
                 "word_timestamps": True,
                 "condition_on_previous_text": condition_on_prev,
-                "vad_filter": True,
-                "vad_parameters": vad_parameters,
+                "vad_filter": use_vad,
+                "vad_parameters": vad_parameters if use_vad else None,
                 "beam_size": 5,
                 "best_of": 5,
                 "temperature": [0.0, 0.2, 0.4, 0.6, 0.8],

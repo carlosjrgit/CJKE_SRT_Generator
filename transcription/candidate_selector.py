@@ -70,8 +70,8 @@ class TranscriptionCandidateSelector:
         valid_scored_candidates.sort(key=lambda x: x[0], reverse=True)
         best_score, best_candidate = valid_scored_candidates[0]
 
-        # Se o melhor candidato tiver score crítico (< 0.28), é preferível não gerar legenda
-        if best_score < 0.28:
+        # Se o melhor candidato tiver score crítico (< 0.18), é preferível não gerar legenda
+        if best_score < 0.18:
             logger.info(f"[CANDIDATE REJEITADO] Score composto acústico crítico ({best_score:.2f}) -> Descartando fala duvidosa: '{best_candidate.text}'")
             return None, RejectionReason.LOW_ACOUSTIC_CONFIDENCE
 

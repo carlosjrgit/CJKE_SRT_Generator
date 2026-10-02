@@ -96,18 +96,18 @@ class AudioProcessingConfig:
     sample_format: str = "s16le"
     chunk_duration_sec: float = 240.0  # 4 minutos por chunk
     chunk_overlap_sec: float = 2.0     # 2 segundos de margem de segurança
-    min_silence_duration_ms: int = 400
-    speech_pad_ms: int = 400
-    vad_threshold: float = 0.45
+    min_silence_duration_ms: int = 500
+    speech_pad_ms: int = 500
+    vad_threshold: float = 0.20        # Limiar suave para não cortar sussurros ou falas com BGM
     retry_padding_sec: float = 0.30
-    adaptive_vad_min: float = 0.25
-    adaptive_vad_max: float = 0.55
+    adaptive_vad_min: float = 0.12
+    adaptive_vad_max: float = 0.30
 
 
 @dataclass
 class PipelineFeatureFlags:
     """Feature flags modulares para controle das camadas da pipeline."""
-    use_vad: bool = True
+    use_vad: bool = False                            # False = desativa corte de áudio prévio do VAD, garantindo que o Whisper ouça 100% do vídeo
     use_adaptive_audio_profile: bool = True
     use_adaptive_vad: bool = True
     use_spectral_analysis: bool = True               # Análise de espectrograma e formantes vocais
