@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 # Prompts iniciais orientadores para condicionar Whisper a pontuação e fala natural
 DEFAULT_INITIAL_PROMPTS: dict[str, str] = {
-    "ja": "「会話の文字起こしです。句読点（、。）を適切に含め、自然な話し言葉や方言も正確に記録します。」",
+    "ja": "「会話の文字起こしです。句読点（、。）を適切に含め、自然な話し言葉や方言、囁き声や感情的な声も正確に記録します。」",
     "zh": "“你好，今天天气真好，我们一起出发吧！”",
     "ko": "\"안녕하세요, 오늘 날씨가 참 좋네요.\"",
     "en": "Hello, how are you doing today? Let's get started.",

@@ -60,9 +60,17 @@ class SpeechGate:
         # Definir piso de ruído de referência
         floor_ref = noise_floor_rms if (noise_floor_rms is not None and noise_floor_rms > 0) else 0.001
 
+        # 1b. Análise Espectral avançada de Formantes Vocais e Sussurros
+        has_spectral_speech = False
+        spectral_profile = None
+        if getattr(FEATURE_FLAGS, "use_spectral_analysis", False) and audio_slice is not None and len(audio_slice) > 64:
+            from media.spectral_analyzer import SpectralAnalyzer
+            spectral_profile = SpectralAnalyzer.analyze_slice(audio_slice, sample_rate=sample_rate)
+            has_spectral_speech = spectral_profile.has_voice_formants or spectral_profile.has_whisper_signature
+
         # 2. Descarte de vocalizações puramente não-léxicas (gemidos, respirações, suspiros sem palavras)
-        # Se houver qualquer palavra real misturada (kanji, palavras lexicais ou partículas com verbo), preservar!
-        if not FEATURE_FLAGS.include_non_lexical_vocalizations:
+        # Se houver qualquer palavra real misturada ou se a flag permitir, preservar!
+        if not FEATURE_FLAGS.include_non_lexical_vocalizations and not has_spectral_speech:
             for pat in NON_LEXICAL_VOCALIZATION_PATTERNS:
                 if re.match(pat, text):
                     # Se for puramente ruído vocal sem qualquer palavra léxica real
@@ -73,6 +81,13 @@ class SpeechGate:
                     else:
                         # Dúvida razoável: manter como UNCERTAIN para reavaliação
                         return GateDecision.UNCERTAIN
+
+        # Se o analisador espectral detectou assinatura física de voz humana ou sussurro,
+        # jamais descartar como NON_SPEECH, mesmo que o volume RMS seja baixo!
+        if has_spectral_speech:
+            if segment.avg_logprob > -0.90:
+                return GateDecision.SPEECH
+            return GateDecision.UNCERTAIN
 
         # 3. Evidência estatística forte combinada para NON_SPEECH
         # Nunca descarta apenas por RMS baixo! Exige que o Whisper também aponte ausência de fala e logprob ruim

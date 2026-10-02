@@ -42,7 +42,13 @@ class AudioExtractor:
             return np.empty(0, dtype=np.float32)
 
         # Fast input seeking com precisão milimétrica de amostra (-accurate_seek)
-        # Filtro passa-altas de 80Hz corta rumble de graves, estalos de microfone e ruído mecânico
+        # Filtro com corte de rumble (<80Hz), chiado (>7.5kHz) e equalização dinâmica para sussurros
+        from core.config import FEATURE_FLAGS
+        if getattr(FEATURE_FLAGS, "use_vocal_enhancer", False):
+            audio_filter = "highpass=f=80,lowpass=f=7500,dynaudnorm=p=0.9:s=15"
+        else:
+            audio_filter = "highpass=f=80"
+
         cmd = [
             "ffmpeg",
             "-v", "error",
@@ -52,7 +58,7 @@ class AudioExtractor:
             "-i", str(path),
             "-vn",
             "-map", f"0:a:{audio_track_index}",
-            "-af", "highpass=f=80",
+            "-af", audio_filter,
             "-ac", str(AUDIO_CONFIG.channels),
             "-ar", str(sample_rate),
             "-f", "s16le",

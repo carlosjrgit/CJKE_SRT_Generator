@@ -82,9 +82,19 @@ class SpeechCoverageMap:
                 end_frame = max(0, min(num_frames, end_frame + 1))
                 covered_mask[start_frame:end_frame] = True
 
-        # 3. Identificar trechos contíguos não cobertos com energia acima do piso de ruído
-        # Threshold de atividade vocal na lacuna: pelo menos 1.5x o piso de ruído ou > 0.003
-        activity_threshold = max(0.002, noise_floor_rms * 1.5)
+        # 3. Identificar trechos contíguos não cobertos com energia acústica ou assinatura espectral de voz
+        activity_threshold = max(0.0018, noise_floor_rms * 1.3)
+
+        from core.config import FEATURE_FLAGS
+        spectral_mask = None
+        if getattr(FEATURE_FLAGS, "use_spectral_analysis", False):
+            from media.spectral_analyzer import SpectralAnalyzer
+            spectral_mask = SpectralAnalyzer.compute_spectral_activity_mask(
+                audio_data=audio_data,
+                sample_rate=sample_rate,
+                frame_ms=frame_ms,
+                noise_floor_rms=noise_floor_rms,
+            )
 
         gaps: list[UncoveredSpeechGap] = []
         in_gap = False
@@ -92,7 +102,9 @@ class SpeechCoverageMap:
 
         for f in range(num_frames):
             is_uncovered = not covered_mask[f]
-            has_energy = frame_rms[f] >= activity_threshold
+            has_energy = (frame_rms[f] >= activity_threshold) or (
+                spectral_mask is not None and f < len(spectral_mask) and spectral_mask[f]
+            )
 
             if is_uncovered and has_energy:
                 if not in_gap:

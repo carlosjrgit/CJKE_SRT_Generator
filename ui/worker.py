@@ -133,8 +133,13 @@ class TranscriptionWorker(QThread):
                 )
 
             # 4. Carregar modelo Whisper
-            self.stage_changed.emit("Carregando modelo ASR...")
-            engine = WhisperEngine(model_size_or_path=self.model_name)
+            effective_model = self.model_name
+            from core.config import FEATURE_FLAGS
+            if getattr(FEATURE_FLAGS, "quality_preset", "balanced") == "max_precision":
+                effective_model = "large-v3"
+
+            self.stage_changed.emit(f"Carregando modelo ASR ({effective_model})...")
+            engine = WhisperEngine(model_size_or_path=effective_model)
             engine.load_model(progress_callback=lambda msg: self.stage_changed.emit(msg))
 
             # 5. Planejar chunks
@@ -174,8 +179,12 @@ class TranscriptionWorker(QThread):
                     audio_track_index=self.audio_track_index,
                 )
 
-                # Se houver áudio no chunk, transcrever adaptativamente
+                # Se houver áudio no chunk, aplicar isolamento/realce vocal se configurado e transcrever
                 if len(pcm_audio) > 0:
+                    from media.vocal_separator import VocalSeparator
+                    from core.config import AUDIO_CONFIG
+                    pcm_audio = VocalSeparator.process_audio_chunk(pcm_audio, sample_rate=AUDIO_CONFIG.sample_rate)
+
                     local_segments = engine.transcribe_chunk(
                         pcm_audio,
                         language=self.language_code,

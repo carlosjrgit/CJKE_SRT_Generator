@@ -4,12 +4,15 @@ from subtitles.models import TranscriptionSegment, RejectionReason
 
 logger = logging.getLogger(__name__)
 
-# Respostas conversacionais ultracurtas legítimas em japonês (aizuchi, interjeições e confirmações)
+# Respostas conversacionais ultracurtas legítimas em japonês (aizuchi, interjeições, confirmações e expressões frequentes)
 LEGITIMATE_SHORT_JA_UTTERANCES = {
     "うん", "え", "え？", "はい", "何", "何？", "なに", "なに？", "そう",
     "マジ", "マジ？", "ほんま", "ほんま？", "ええ", "いや", "おん", "あ",
-    "ああ", "ううん", "そうだね", "そっか", "わかった", "はい！", "えっ", "うん！"
+    "ああ", "ううん", "そうだね", "そっか", "わかった", "はい！", "えっ", "うん！",
+    "だめ", "ダメ", "すごい", "スゴイ", "やばい", "ヤバい", "まって", "待って",
+    "やだ", "イヤ", "いく", "イク", "あっ", "んっ", "はぁ", "ふぅ", "いい", "イイ", "もっと"
 }
+
 
 
 class MicroSegmentValidator:

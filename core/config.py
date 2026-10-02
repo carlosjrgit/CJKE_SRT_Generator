@@ -110,12 +110,16 @@ class PipelineFeatureFlags:
     use_vad: bool = True
     use_adaptive_audio_profile: bool = True
     use_adaptive_vad: bool = True
+    use_spectral_analysis: bool = True               # Análise de espectrograma e formantes vocais
+    use_vocal_enhancer: bool = True                  # Pré-realce e normalização dinâmica de formantes vocais
+    use_vocal_separation: bool = False               # Separação vocal por IA (Demucs) se disponível
+    vocal_separation_model: str = "htdemucs"         # Modelo do Demucs para separação
     use_speech_gate: bool = True
     use_repetition_guard: bool = True
     use_microsegment_guard: bool = True
     use_overlap_resolver: bool = True
     reset_context_after_hallucination: bool = True
-    include_non_lexical_vocalizations: bool = False  # False = descarta gemidos/ruídos vocais sem fala
+    include_non_lexical_vocalizations: bool = False   # False = descarta gemidos puros sem fala, preservando fala real
     use_confidence_analysis: bool = True
     use_second_pass: bool = True
     use_coverage_recovery: bool = True
@@ -128,10 +132,11 @@ class PipelineFeatureFlags:
     use_whisperx: bool = False
     use_diarization: bool = False
     debug_dump_json: bool = True
-    max_chars_per_sec: float = 18.0  # Limite físico para evitar textos impossíveis em microsegmentos
-    min_valid_segment_duration: float = 0.35  # Duração mínima para segmentos de fala válidos
+    max_chars_per_sec: float = 22.0  # Limite físico relaxado para falas rápidas do japonês
+    min_valid_segment_duration: float = 0.25  # Duração mínima para segmentos de fala válidos
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
+
 
 
 @dataclass
