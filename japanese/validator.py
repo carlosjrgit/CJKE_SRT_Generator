@@ -7,8 +7,15 @@ from typing import Sequence
 import logging
 import re
 
+from core.config import FEATURE_FLAGS
 from subtitles.models import TranscriptionSegment, ConfidenceLevel
 from japanese.morphology import JapaneseMorphologyAnalyzer, MorphemeToken, KANSAI_MARKERS
+from japanese.jav_profile import (
+    ALL_JAV_LEXICAL_TERMS,
+    JAV_PHONETIC_CONTRACTIONS,
+    contains_real_lexical_content,
+    detect_jav_homophone_anomalies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +34,11 @@ COMMON_ONOMATOPOEIA = {
     "フワフワ", "モグモグ", "バタバタ", "ガタガタ", "ゾクゾク", "ワイワイ"
 }
 
-# Contrações coloquiais legítimas
+# Contrações coloquiais legítimas (incluindo contrações fonéticas da fala rápida/intensa)
 VALID_CONTRACTIONS = {
     "てる", "てた", "てく", "てった", "とく", "といた", "なきゃ", "なくちゃ",
-    "ちゃう", "ちゃった", "じゃう", "じゃった", "っけ", "じゃん", "だろ", "でしょ"
-}
+    "ちゃう", "ちゃった", "じゃう", "じゃった", "っけ", "じゃん", "だろ", "でしょ",
+} | JAV_PHONETIC_CONTRACTIONS
 
 
 class JapaneseTranscriptValidator:
@@ -64,13 +71,25 @@ class JapaneseTranscriptValidator:
             anomalies.append("Sequência atípica de kanji desconexos sem partículas")
 
         # 3. Checar início inválido de frase com sokuon isolado ("っ" inicial solto)
+        # Na fala ofegante/entrecortada por respiração (ex: "っ、ダメ…", "っ…まって"), só sinalizar
+        # se não houver palavra léxica real após o sokuon inicial.
         if text.startswith("っ") or text.startswith("ッ"):
-            if len(text) <= 3 or not any(k in text for k in ["って", "っけ", "っち"]):
+            remainder = text.lstrip("っッ、。…・, ")
+            if len(text) <= 3 or (
+                not any(k in text for k in ["って", "っけ", "っち"])
+                and not contains_real_lexical_content(remainder)
+            ):
                 anomalies.append("Início anômalo com sokuon isolado")
 
         # 4. Avaliar se o segmento é composto exclusivamente por partículas soltas
         if len(tokens) >= 2 and all(t.is_particle for t in tokens):
             anomalies.append("Segmento composto exclusivamente por partículas desconexas")
+
+        # 5. No perfil JAV, sinalizar possíveis erros de homófono do Whisper para revisão contextual
+        if getattr(FEATURE_FLAGS, "is_jav_profile", False):
+            homophone_warnings = detect_jav_homophone_anomalies(text)
+            if homophone_warnings:
+                anomalies.extend(homophone_warnings)
 
         # Atualizar suspeita e razões
         if anomalies:
@@ -100,6 +119,8 @@ class JapaneseTranscriptValidator:
         if any(ono in clean for ono in COMMON_ONOMATOPOEIA):
             return True
         if any(c in clean for c in VALID_CONTRACTIONS):
+            return True
+        if any(term in clean for term in ALL_JAV_LEXICAL_TERMS):
             return True
         return False
 

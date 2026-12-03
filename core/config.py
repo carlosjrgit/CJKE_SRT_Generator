@@ -107,35 +107,44 @@ class AudioProcessingConfig:
 @dataclass
 class PipelineFeatureFlags:
     """Feature flags modulares para controle das camadas da pipeline."""
+    content_profile: str = "jav"                     # "jav" (sintonia fina JAV) ou "general" (padrão CJKE)
     use_vad: bool = False                            # False = desativa corte de áudio prévio do VAD, garantindo que o Whisper ouça 100% do vídeo
     use_adaptive_audio_profile: bool = True
     use_adaptive_vad: bool = True
-    use_spectral_analysis: bool = True               # Análise de espectrograma e formantes vocais
-    use_vocal_enhancer: bool = True                  # Pré-realce e normalização dinâmica de formantes vocais
+    use_spectral_analysis: bool = True               # Análise de espectrograma, formantes vocais, respiração e zumbido mecânico
+    use_vocal_enhancer: bool = True                  # Pré-realce, soft limiter e normalização dinâmica de formantes vocais
+    use_mechanical_hum_suppression: bool = True      # Atenuação adaptativa de zumbidos estacionários (vibradores/motores)
+    use_dynamic_soft_limiter: bool = True            # Protege sussurros de serem esmagados por picos súbitos de gritos no chunk
     use_vocal_separation: bool = False               # Separação vocal por IA (Demucs) se disponível
     vocal_separation_model: str = "htdemucs"         # Modelo do Demucs para separação
     use_speech_gate: bool = True
     use_repetition_guard: bool = True
     use_microsegment_guard: bool = True
     use_overlap_resolver: bool = True
+    preserve_overlapping_dialogue: bool = True       # Preserva falas simultâneas distintas de 2+ participantes em vez de descartar
+    filter_background_announcements: bool = True     # Filtra anúncios formais distantes de trem/metrô/TV com baixo SNR
     reset_context_after_hallucination: bool = True
-    include_non_lexical_vocalizations: bool = False   # False = descarta gemidos puros sem fala, preservando fala real
+    include_non_lexical_vocalizations: bool = False  # False = descarta gemidos/respirações puras sem fala, preservando fusão com fala real
     use_confidence_analysis: bool = True
     use_second_pass: bool = True
     use_coverage_recovery: bool = True
     use_secondary_precision_model: bool = False
     secondary_model_name: str = "large-v3"
     condition_on_previous_text: bool = False
-    quality_preset: str = "balanced"  # "fast", "balanced", "max_precision"
+    quality_preset: str = "balanced"                 # "fast", "balanced", "max_precision"
     use_japanese_validation: bool = True
     use_local_llm: bool = True
     use_whisperx: bool = False
     use_diarization: bool = False
     debug_dump_json: bool = True
-    max_chars_per_sec: float = 22.0  # Limite físico relaxado para falas rápidas do japonês
-    min_valid_segment_duration: float = 0.25  # Duração mínima para segmentos de fala válidos
+    max_chars_per_sec: float = 22.0                  # Limite físico relaxado para falas rápidas do japonês
+    min_valid_segment_duration: float = 0.25         # Duração mínima para segmentos de fala válidos
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
+
+    @property
+    def is_jav_profile(self) -> bool:
+        return self.content_profile.lower() == "jav"
 
 
 

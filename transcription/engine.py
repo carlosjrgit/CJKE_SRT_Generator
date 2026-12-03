@@ -15,8 +15,12 @@ logger = logging.getLogger(__name__)
 
 
 # Prompts iniciais orientadores para condicionar Whisper a pontuação e fala natural
+from japanese.jav_profile import JAV_INITIAL_PROMPT, JAV_HOTWORDS
+
+GENERAL_JA_INITIAL_PROMPT = "「会話の文字起こしです。句読点（、。）を適切に含め、自然な話し言葉や方言、囁き声や感情的な声も正確に記録します。」"
+
 DEFAULT_INITIAL_PROMPTS: dict[str, str] = {
-    "ja": "「会話の文字起こしです。句読点（、。）を適切に含め、自然な話し言葉や方言、囁き声や感情的な声も正確に記録します。」",
+    "ja": JAV_INITIAL_PROMPT,
     "zh": "“你好，今天天气真好，我们一起出发吧！”",
     "ko": "\"안녕하세요, 오늘 날씨가 참 좋네요.\"",
     "en": "Hello, how are you doing today? Let's get started.",
@@ -143,6 +147,8 @@ class WhisperEngine:
         initial_prompt: str | None = None,
         acoustic_profile=None,
         hotwords: str | None = None,
+        progress_callback: Callable[[float, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> list[TranscriptionSegment]:
         """
         Transcreve um array de áudio float32 a 16kHz mono.
@@ -172,8 +178,15 @@ class WhisperEngine:
             "speech_pad_ms": max(450, speech_pad),
         }
 
-        # Compor prompt inicial orientador com prompt customizado (se fornecido)
-        base_prompt = DEFAULT_INITIAL_PROMPTS.get(language, "")
+        # Compor prompt inicial orientador e hotwords (calibrados para perfil JAV quando ativo)
+        is_jav = (language == "ja" and getattr(FEATURE_FLAGS, "is_jav_profile", False))
+        if is_jav:
+            base_prompt = DEFAULT_INITIAL_PROMPTS["ja"]
+            effective_hotwords = hotwords if hotwords is not None else JAV_HOTWORDS
+        else:
+            base_prompt = GENERAL_JA_INITIAL_PROMPT if language == "ja" else DEFAULT_INITIAL_PROMPTS.get(language, "")
+            effective_hotwords = hotwords
+
         if initial_prompt:
             effective_prompt = f"{base_prompt} {initial_prompt}".strip() if base_prompt else initial_prompt
         else:
@@ -197,8 +210,8 @@ class WhisperEngine:
                 "hallucination_silence_threshold": 0.8,
                 "initial_prompt": effective_prompt,
             }
-            if hotwords:
-                transcribe_kwargs["hotwords"] = hotwords
+            if effective_hotwords:
+                transcribe_kwargs["hotwords"] = effective_hotwords
 
             segments_generator, info = self._model.transcribe(
                 audio_data,
@@ -206,7 +219,18 @@ class WhisperEngine:
             )
 
             result_segments: list[TranscriptionSegment] = []
+            chunk_duration_sec = len(audio_data) / AUDIO_CONFIG.sample_rate
             for s in segments_generator:
+                if cancel_check and cancel_check():
+                    logger.info("Cancelamento detectado durante 1ª passagem do chunk.")
+                    break
+
+                if progress_callback:
+                    try:
+                        progress_callback(min(chunk_duration_sec, float(s.end)), "transcribing")
+                    except Exception:
+                        pass
+
                 words: list[WordTiming] = []
                 if s.words:
                     for w in s.words:
@@ -264,12 +288,20 @@ class WhisperEngine:
                 evaluated_seg = ConfidenceAnalyzer.evaluate_segment(raw_seg, language=language)
                 result_segments.append(evaluated_seg)
 
+            if cancel_check and cancel_check():
+                return result_segments
+
             # Filtragem de Alucinações clássicas
             from transcription.hallucination_detector import HallucinationDetector
             filtered_segments = HallucinationDetector.filter_hallucinations(result_segments, language=language)
 
             # 5. Retranscrição de Segunda Passagem (seletiva para trechos suspeitos)
-            if FEATURE_FLAGS.use_second_pass:
+            if FEATURE_FLAGS.use_second_pass and not (cancel_check and cancel_check()):
+                if progress_callback:
+                    try:
+                        progress_callback(chunk_duration_sec, "retrying")
+                    except Exception:
+                        pass
                 from transcription.retry_decoder import RetryDecoder
                 filtered_segments = RetryDecoder.refine_segments(
                     engine=self,
@@ -278,10 +310,16 @@ class WhisperEngine:
                     chunk_start_sec=0.0,
                     language=language,
                     context_prompt=initial_prompt,
+                    hotwords=effective_hotwords,
                 )
 
             # 6. Passagem de Recuperação de Cobertura (Coverage Recovery Pass)
-            if FEATURE_FLAGS.use_coverage_recovery:
+            if FEATURE_FLAGS.use_coverage_recovery and not (cancel_check and cancel_check()):
+                if progress_callback:
+                    try:
+                        progress_callback(chunk_duration_sec, "recovering")
+                    except Exception:
+                        pass
                 from transcription.coverage_map import SpeechCoverageMap
                 from transcription.recovery import MissingSpeechRecoveryPass
                 noise_floor_val = acoustic_profile.noise_floor_rms if acoustic_profile is not None else 0.002
@@ -298,6 +336,8 @@ class WhisperEngine:
                         gaps=gaps,
                         chunk_start_sec=0.0,
                         language=language,
+                        hotwords=effective_hotwords,
+                        noise_floor_rms=noise_floor_val,
                     )
                     if recovered:
                         filtered_segments.extend(recovered)

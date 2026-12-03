@@ -120,7 +120,19 @@ class OllamaProvider(LocalLLMProvider):
                 suspected_asr_error=False
             )
 
-        system_instruction = """Você é um especialista em pós-processamento e transcrição de áudio em língua japonesa (ASR Post-Processor).
+        from core.config import FEATURE_FLAGS
+        is_jav = getattr(FEATURE_FLAGS, "is_jav_profile", False)
+
+        jav_rules_block = ""
+        if is_jav:
+            jav_rules_block = """
+REGRAS ADICIONAIS DO PERFIL DE DIÁLOGO ADULTO/INFORMAL JAPONÊS (JAV):
+6. NUNCA censure, suavize ou substitua vocabulário explícito, anatômico ou vulgar (ex: ちんこ, ちんぽ, まんこ, おっぱい, 乳首, ザーメン, 中出し, 顔射, フェラ, イク, イっちゃう, 濡れてる, 入ってる). Mantenha fielmente o registro original.
+7. PRESERVE INTEGRALMENTE expressões com ambiguidade pragmática dependente de entonação (ダメ, やめて, やめろ, いや, やだ, 待って, 恥ずかしい, お願い, ごめんなさい, 許して) e repetições enfáticas rápidas (ダメダメ, まってまって, イクイク, もっともっと).
+8. PRESERVE contrações fonéticas e omissões de partículas típicas da fala ofegante (きもちい, イっちゃう, イキそう, 濡れてる, 入ってる, 出ちゃう).
+9. Corrija apenas erros óbvios de homófono do ASR quando confirmados pelo contexto da cena (ex: 中田氏 -> 中出し, 感謝して -> 顔射して, 万個 -> まんこ, 地区美 -> 乳首, ヘラして -> フェラして, ラーメン出して -> ザーメン出して)."""
+
+        system_instruction = f"""Você é um especialista em pós-processamento e transcrição de áudio em língua japonesa (ASR Post-Processor).
 Seu objetivo é verificar se o segmento [TARGET] foi corrompido por erro fonético/homófono do Whisper ou se está correto dentro do contexto da conversa.
 
 REGRAS INVIOLÁVEIS:
@@ -128,17 +140,17 @@ REGRAS INVIOLÁVEIS:
 2. Dialeto de Kansai (Kansai-ben, ex: 〜やん, 〜ねん, 〜へん, あかん, せやな, ほんま), gírias, elisões (〜てる, 〜ちゃう) e sujeitos omitidos são 100% VÁLIDOS e NATURAIS. NUNCA os altere para japonês formal padrão.
 3. Se a frase original fizer sentido no contexto, responda status="KEEP".
 4. Apenas responda status="REPLACE" se houver um erro claro de homófono ou kanji bizarro e você tiver certeza absoluta de qual é a palavra correta baseada no som e contexto.
-5. Responda ESTRITAMENTE em formato JSON.
+5. Responda ESTRITAMENTE em formato JSON.{jav_rules_block}
 
 FORMATO OBRIGATÓRIO DE RESPOSTA JSON:
-{
+{{
   "status": "KEEP" | "REPLACE" | "UNCERTAIN",
   "original": "texto original",
   "corrected": "texto corrigido ou mantido",
   "confidence": 0.95,
   "reason": "explicação técnica curta da decisão",
   "suspected_asr_error": true ou false
-}"""
+}}"""
 
         payload = {
             "model": self._active_model,

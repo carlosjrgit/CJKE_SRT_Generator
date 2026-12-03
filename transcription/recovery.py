@@ -34,6 +34,8 @@ class MissingSpeechRecoveryPass:
         language: str = "ja",
         sample_rate: int = AUDIO_CONFIG.sample_rate,
         padding_sec: float = 0.35,
+        hotwords: str | None = None,
+        noise_floor_rms: float | None = None,
     ) -> list[TranscriptionSegment]:
         """
         Transcreve as lacunas suspeitas com vad_filter=False e valida hipóteses geradas.
@@ -63,19 +65,25 @@ class MissingSpeechRecoveryPass:
 
             try:
                 # Transcrição focada com vad_filter=False porque o VAD já falhou ao detectar este trecho
+                rec_kwargs = {
+                    "language": language,
+                    "task": "transcribe",
+                    "word_timestamps": True,
+                    "condition_on_previous_text": False,
+                    "vad_filter": False,  # Essencial para recuperar o que o VAD cortou!
+                    "beam_size": 6,
+                    "best_of": 6,
+                    "temperature": [0.0, 0.2],
+                    "repetition_penalty": 1.0,
+                    "no_repeat_ngram_size": 0,
+                    "initial_prompt": None,
+                }
+                if hotwords:
+                    rec_kwargs["hotwords"] = hotwords
+
                 transcribe_generator, _ = engine._model.transcribe(
                     gap_audio,
-                    language=language,
-                    task="transcribe",
-                    word_timestamps=True,
-                    condition_on_previous_text=False,
-                    vad_filter=False,  # Essencial para recuperar o que o VAD cortou!
-                    beam_size=6,
-                    best_of=6,
-                    temperature=[0.0, 0.2],
-                    repetition_penalty=1.0,
-                    no_repeat_ngram_size=0,
-                    initial_prompt=None,
+                    **rec_kwargs
                 )
 
                 for r in transcribe_generator:
@@ -126,6 +134,19 @@ class MissingSpeechRecoveryPass:
 
                     # 4. Avaliar confiança
                     rec_seg = ConfidenceAnalyzer.evaluate_segment(rec_seg, language=language)
+
+                    # 4b. Passar pelo SpeechGate para impedir que gemidos puros, respiração ou zumbido
+                    # mecânico recuperados da lacuna sejam injetados como legenda
+                    from transcription.speech_gate import SpeechGate, GateDecision
+                    gate_decision = SpeechGate.evaluate(
+                        rec_seg,
+                        audio_slice=gap_audio,
+                        sample_rate=sample_rate,
+                        noise_floor_rms=noise_floor_rms,
+                    )
+                    if gate_decision == GateDecision.NON_SPEECH:
+                        logger.debug(f"[RECOVERY REJEIÇÃO] SpeechGate classificou lacuna recuperada como NON_SPEECH: '{text_clean}'")
+                        continue
 
                     # 5. Descartar se for alucinação típica
                     if HallucinationDetector.is_hallucination(rec_seg, language=language):

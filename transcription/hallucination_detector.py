@@ -113,10 +113,30 @@ class HallucinationDetector:
                     logger.warning(f"Alucinação de caractere repetitivo detectada: '{text}'")
                     return True
 
-        # 5. Repetição cíclica de palavras ou frases curtas
-        if cls._has_cyclic_repetition(text):
-            logger.warning(f"Alucinação de loop cíclico detectada: '{text}'")
-            return True
+        # 5. Repetição cíclica de palavras ou frases curtas (preservando repetições enfáticas JAV válidas)
+        from core.config import FEATURE_FLAGS
+        from japanese.jav_profile import is_legitimate_emphatic_repetition, is_distant_background_announcement
+
+        if not (language == "ja" and getattr(FEATURE_FLAGS, "is_jav_profile", False) and is_legitimate_emphatic_repetition(text)):
+            if cls._has_cyclic_repetition(text):
+                logger.warning(f"Alucinação de loop cíclico detectada: '{text}'")
+                return True
+
+        # 5b. Fala secundária distante: anúncios formais gravados de transporte público (trem/metrô/ônibus)
+        # Apenas descarta quando há sinal acústico/estatístico de segundo plano (distante/baixo SNR)
+        if (
+            language == "ja"
+            and getattr(FEATURE_FLAGS, "filter_background_announcements", False)
+            and is_distant_background_announcement(text)
+        ):
+            is_distant_bg = (
+                segment.no_speech_prob > 0.28
+                or segment.avg_logprob < -0.55
+                or (0.0 < segment.acoustic_score < 0.012)
+            )
+            if is_distant_bg:
+                logger.info(f"Anúncio formal distante de transporte/fundo filtrado: '{text}'")
+                return True
 
         # 6. Segmento com no_speech_prob extremamente alto (> 0.85) e texto genérico curto
         if segment.no_speech_prob > 0.85 and len(clean_text) <= 5:

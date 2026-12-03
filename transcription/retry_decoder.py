@@ -31,6 +31,7 @@ class RetryDecoder:
         language: str = "ja",
         sample_rate: int = AUDIO_CONFIG.sample_rate,
         context_prompt: str | None = None,
+        hotwords: str | None = None,
     ) -> list[TranscriptionSegment]:
         """
         Varre os segmentos transcritos e reprocessa somente os que precisam de reavaliação.
@@ -50,7 +51,7 @@ class RetryDecoder:
 
             # 2. Filtro imediato de microsegmentos e taxa impossível
             from transcription.microsegment_validator import MicroSegmentValidator
-            is_phys_valid, phys_reason = MicroSegmentValidator.validate(seg)
+            is_phys_valid, phys_reason = MicroSegmentValidator.validate(seg, language=language)
             if not is_phys_valid:
                 logger.info(f"[RETRY GUARD] Descartando microsegmento/taxa impossível #{seg.id}: '{seg.text}' ({phys_reason})")
                 continue
@@ -95,19 +96,25 @@ class RetryDecoder:
                 # 2ª Passagem: Parâmetros controlados.
                 # Como a janela já foi selecionada previamente como fala suspeita,
                 # usamos vad_filter=False para não reaplicar o corte do VAD que truncou a fala original.
+                retry_kwargs = {
+                    "language": language,
+                    "task": "transcribe",
+                    "word_timestamps": True,
+                    "condition_on_previous_text": False,  # Sem contaminação de contexto em cascata
+                    "vad_filter": False,                 # Evita repetir o mesmo corte errôneo do VAD
+                    "beam_size": 6,
+                    "best_of": 6,
+                    "repetition_penalty": 1.0,           # Neutro para permitir reduplicações válidas
+                    "no_repeat_ngram_size": 0,           # 0 = desativado (sem bloqueio de repetições naturais)
+                    "temperature": [0.0, 0.2],           # Temperaturas determinísticas estritas
+                    "initial_prompt": None,              # Prompt limpo para não forçar alucinação
+                }
+                if hotwords:
+                    retry_kwargs["hotwords"] = hotwords
+
                 retry_generator, _ = engine._model.transcribe(
                     slice_audio,
-                    language=language,
-                    task="transcribe",
-                    word_timestamps=True,
-                    condition_on_previous_text=False,  # Sem contaminação de contexto em cascata
-                    vad_filter=False,                 # Evita repetir o mesmo corte errôneo do VAD
-                    beam_size=6,
-                    best_of=6,
-                    repetition_penalty=1.0,           # Neutro para permitir reduplicações válidas
-                    no_repeat_ngram_size=0,           # 0 = desativado (sem bloqueio de repetições naturais)
-                    temperature=[0.0, 0.2],           # Temperaturas determinísticas estritas
-                    initial_prompt=None,              # Prompt limpo para não forçar alucinação
+                    **retry_kwargs
                 )
 
                 retry_results = list(retry_generator)

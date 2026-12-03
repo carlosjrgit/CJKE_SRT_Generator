@@ -82,8 +82,12 @@ class SegmentDeduplicator:
             if text_similarity(first_half, second_half) > 0.90:
                 return True
 
-        # Repetição de pontuação ou expressões em CJK
+        # Repetição de pontuação ou expressões em CJK (preservando repetições enfáticas JAV válidas)
         if len(clean) >= 15:
+            from core.config import FEATURE_FLAGS
+            from japanese.jav_profile import is_legitimate_emphatic_repetition
+            if getattr(FEATURE_FLAGS, "is_jav_profile", False) and is_legitimate_emphatic_repetition(clean):
+                return False
             # Verificar se os primeiros 5 caracteres se repetem ciclicamente
             chunk_5 = clean[:5]
             if clean.count(chunk_5) >= 3:

@@ -50,6 +50,7 @@ class TranscriptionWorker(QThread):
         audio_track_index: int = 0,
         model_name: str = "large-v3-turbo",
         resume_from_checkpoint: bool = False,
+        content_profile: str | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -58,6 +59,7 @@ class TranscriptionWorker(QThread):
         self.audio_track_index = audio_track_index
         self.model_name = model_name
         self.resume_from_checkpoint = resume_from_checkpoint
+        self.content_profile = content_profile
 
         self._is_cancelled = False
         self._is_paused = False
@@ -79,7 +81,14 @@ class TranscriptionWorker(QThread):
 
     def run(self) -> None:
         """Pipeline principal de execução."""
-        logger.info(f"Iniciando worker de transcrição para: {self.video_path.name} ({self.language_code})")
+        from core.config import FEATURE_FLAGS
+        if self.content_profile:
+            FEATURE_FLAGS.content_profile = self.content_profile
+
+        logger.info(
+            f"Iniciando worker de transcrição para: {self.video_path.name} "
+            f"(idioma={self.language_code}, perfil={FEATURE_FLAGS.content_profile})"
+        )
         start_wall_time = time.time()
 
         try:
@@ -185,11 +194,46 @@ class TranscriptionWorker(QThread):
                     from core.config import AUDIO_CONFIG
                     pcm_audio = VocalSeparator.process_audio_chunk(pcm_audio, sample_rate=AUDIO_CONFIG.sample_rate)
 
+                    last_ui_emit = [0.0]
+                    chunk_len = max(0.01, chunk.end_sec - chunk.start_sec)
+
+                    def _on_chunk_progress(local_sec: float, phase: str) -> None:
+                        now = time.time()
+                        if phase == "transcribing" and (now - last_ui_emit[0]) < 0.35:
+                            return
+                        last_ui_emit[0] = now
+
+                        # 1ª passagem avança até 88% do chunk; retry = 93%; recovery = 97%
+                        if phase == "transcribing":
+                            frac = min(1.0, max(0.0, local_sec / chunk_len)) * 0.88
+                            cur_fmt = _format_time_simple(chunk.start_sec + local_sec)
+                            self.stage_changed.emit(f"Transcrevendo trecho {chunk_start_fmt} – {chunk_end_fmt} ({cur_fmt})...")
+                        elif phase == "retrying":
+                            frac = 0.93
+                            self.stage_changed.emit(f"Refinando trechos suspeitos ({chunk_start_fmt} – {chunk_end_fmt})...")
+                        else:
+                            frac = 0.97
+                            self.stage_changed.emit(f"Recuperando falas sutis ({chunk_start_fmt} – {chunk_end_fmt})...")
+
+                        cur_abs = min(total_duration, chunk.start_sec + (frac * chunk_len))
+                        elapsed_w = now - processing_start_time
+                        done_in_sess = max(0.0, cur_abs - start_from_sec)
+                        spd = (done_in_sess / elapsed_w) if elapsed_w > 0.5 else 0.0
+                        rem = max(0.0, total_duration - cur_abs)
+                        eta = (rem / spd) if spd > 0 else 0.0
+                        self.progress_updated.emit(cur_abs, total_duration, spd, eta)
+
                     local_segments = engine.transcribe_chunk(
                         pcm_audio,
                         language=self.language_code,
-                        acoustic_profile=acoustic_profile
+                        acoustic_profile=acoustic_profile,
+                        progress_callback=_on_chunk_progress,
+                        cancel_check=lambda: self._is_cancelled,
                     )
+                    if self._is_cancelled:
+                        logger.info("Transcrição cancelada pelo usuário durante o chunk.")
+                        self.cancelled.emit()
+                        return
                     # Mapear para timestamps absolutos preservando todos os metadados
                     abs_segments = ChunkManager.map_to_absolute_segments(local_segments, chunk.start_sec)
                 else:

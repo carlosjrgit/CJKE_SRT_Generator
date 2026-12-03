@@ -1,24 +1,27 @@
 import logging
+import re
+
 from core.config import FEATURE_FLAGS
 from subtitles.models import TranscriptionSegment, RejectionReason
+from japanese.jav_profile import ALL_JAV_LEXICAL_TERMS, EMPHATIC_REPEATABLE_JA_TERMS
 
 logger = logging.getLogger(__name__)
 
-# Respostas conversacionais ultracurtas legítimas em japonês (aizuchi, interjeições, confirmações e expressões frequentes)
-LEGITIMATE_SHORT_JA_UTTERANCES = {
+# Respostas conversacionais ultracurtas legítimas em japonês (aizuchi, interjeições, confirmações e vocabulário JAV)
+LEGITIMATE_SHORT_JA_UTTERANCES: set[str] = {
     "うん", "え", "え？", "はい", "何", "何？", "なに", "なに？", "そう",
     "マジ", "マジ？", "ほんま", "ほんま？", "ええ", "いや", "おん", "あ",
     "ああ", "ううん", "そうだね", "そっか", "わかった", "はい！", "えっ", "うん！",
     "だめ", "ダメ", "すごい", "スゴイ", "やばい", "ヤバい", "まって", "待って",
-    "やだ", "イヤ", "いく", "イク", "あっ", "んっ", "はぁ", "ふぅ", "いい", "イイ", "もっと"
-}
-
+    "やだ", "イヤ", "いく", "イク", "あっ", "んっ", "はぁ", "ふぅ", "いい", "イイ", "もっと",
+} | ALL_JAV_LEXICAL_TERMS | EMPHATIC_REPEATABLE_JA_TERMS
 
 
 class MicroSegmentValidator:
     """
     Verifica a plausibilidade física da relação entre a duração temporal do áudio
-    e a quantidade de texto gerado pelo ASR, sem descartar falas ultracurtas legítimas do japonês.
+    e a quantidade de texto gerado pelo ASR, sem descartar falas ultracurtas legítimas do japonês
+    (incluindo contrações fonéticas e vocabulário intenso/sussurrado do perfil JAV).
     """
 
     @classmethod
@@ -36,12 +39,32 @@ class MicroSegmentValidator:
         if duration <= 0.04:
             return False, RejectionReason.MICRO_SEGMENT
 
-        # 2. Exceção para falas conversacionais ultracurtas legítimas japonesas (ex: うん, はい, え？, マジ？)
-        stripped_punct = clean_text.rstrip("?？！!。、…")
-        is_legit_short = (clean_text in LEGITIMATE_SHORT_JA_UTTERANCES or stripped_punct in LEGITIMATE_SHORT_JA_UTTERANCES)
+        is_jav = getattr(FEATURE_FLAGS, "is_jav_profile", False)
+
+        # 2. Exceção para falas conversacionais ultracurtas legítimas japonesas (ex: うん, はい, え？, だめっ, まってー, イク！)
+        stripped_punct = clean_text.rstrip("?？！!。、…・")
+        stripped_expressive = re.sub(r"[っッー〜~?？！!。、…・]+$", "", clean_text)
+        is_legit_short = (
+            clean_text in LEGITIMATE_SHORT_JA_UTTERANCES
+            or stripped_punct in LEGITIMATE_SHORT_JA_UTTERANCES
+            or (len(stripped_expressive) >= 2 and stripped_expressive in LEGITIMATE_SHORT_JA_UTTERANCES)
+        )
         if is_legit_short and language == "ja":
-            # Se a confiança for instável / crítica (< 0.50) ou tiver evidência de silêncio (no_speech > 0.45 e logprob ruim), rejeita
-            if segment.confidence_score < 0.50 or (segment.no_speech_prob > 0.45 and segment.avg_logprob < -0.90):
+            # Para palavras lexicais de >=2 chars no perfil JAV (sussurradas/ofegantes), tolerar confiança
+            # ligeiramente menor (0.38) desde que não haja evidência forte de silêncio.
+            # Para partículas/interjeições de 1 char (ex: "あ"), manter rigor estrito (>= 0.50).
+            if is_jav and len(stripped_expressive) >= 2:
+                min_conf = 0.38
+                max_no_speech = 0.55
+                min_logprob = -1.05
+            else:
+                min_conf = 0.50
+                max_no_speech = 0.45
+                min_logprob = -0.90
+
+            if segment.confidence_score < min_conf or (
+                segment.no_speech_prob > max_no_speech and segment.avg_logprob < min_logprob
+            ):
                 return False, RejectionReason.MICRO_SEGMENT
             return True, None
 
@@ -54,7 +77,7 @@ class MicroSegmentValidator:
             )
             return False, RejectionReason.IMPOSSIBLE_TEXT_RATE
 
-        # 4. Microsegmentos (< 350ms) com baixa confiança acústica e texto longo
+        # 4. Microsegmentos (< 250ms) com baixa confiança acústica ou texto excessivamente longo
         if duration < FEATURE_FLAGS.min_valid_segment_duration:
             if (segment.confidence_score < 0.45 and segment.no_speech_prob > 0.45) or len(clean_text) > 8:
                 logger.warning(

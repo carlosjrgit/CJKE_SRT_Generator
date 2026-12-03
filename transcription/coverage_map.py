@@ -102,9 +102,12 @@ class SpeechCoverageMap:
 
         for f in range(num_frames):
             is_uncovered = not covered_mask[f]
-            has_energy = (frame_rms[f] >= activity_threshold) or (
-                spectral_mask is not None and f < len(spectral_mask) and spectral_mask[f]
-            )
+            if spectral_mask is not None and f < len(spectral_mask):
+                # Quando análise espectral está ativa, spectral_mask já combina energia RMS,
+                # formantes vocais e banda de sussurros, suprimindo zumbido mecânico puro e respiração pura.
+                has_energy = bool(spectral_mask[f])
+            else:
+                has_energy = bool(frame_rms[f] >= activity_threshold)
 
             if is_uncovered and has_energy:
                 if not in_gap:

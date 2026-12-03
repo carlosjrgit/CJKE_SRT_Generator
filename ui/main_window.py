@@ -12,12 +12,12 @@ import sys
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QFileDialog, QComboBox, QMessageBox,
-    QFrame, QSizePolicy, QTabWidget, QScrollArea
+    QFrame, QSizePolicy, QTabWidget, QScrollArea, QCheckBox
 )
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QDragEnterEvent, QDropEvent
 
-from core.config import SUPPORTED_LANGUAGES, CONFIG
+from core.config import SUPPORTED_LANGUAGES, CONFIG, FEATURE_FLAGS
 from core.hardware import HardwareDetector, HardwareInfo
 from core.logging_setup import LogEmitter
 from media.probe import MediaAnalyzer, MediaInfo
@@ -148,10 +148,13 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(video_card)
 
-        # 2. Card de Configurações (Idioma e Faixa de Áudio)
+        # 2. Card de Configurações (Idioma, Faixa de Áudio e Perfil Acústico)
         config_card = QFrame()
         config_card.setObjectName("card")
-        config_layout = QHBoxLayout(config_card)
+        config_outer = QVBoxLayout(config_card)
+        config_outer.setSpacing(12)
+
+        config_layout = QHBoxLayout()
         config_layout.setSpacing(20)
 
         # Seletor de Idioma
@@ -167,9 +170,50 @@ class MainWindow(QMainWindow):
         lang_group.addWidget(self.combo_lang)
         config_layout.addLayout(lang_group, stretch=1)
 
+        # Seletor de Perfil Acústico / Conteúdo
+        profile_group = QVBoxLayout()
+        lbl_profile = QLabel("PERFIL ACÚSTICO / CONTEÚDO:")
+        lbl_profile.setObjectName("sectionHeader")
+        profile_group.addWidget(lbl_profile)
+
+        self.combo_profile = QComboBox()
+        self.combo_profile.addItem("JAV — Japonês Adulto (Sintonia Fina)", userData="jav")
+        self.combo_profile.addItem("Geral — Padrão CJKE", userData="general")
+        self.combo_profile.setToolTip(
+            "JAV: calibra pesos de confiança, dinâmica sussurro↔grito, filtro de gemidos puros vs. fusão com fala,\n"
+            "hotwords e vocabulário coloquial/explícito, repetições enfáticas e supressão de zumbido mecânico."
+        )
+        default_profile_idx = 0 if FEATURE_FLAGS.is_jav_profile else 1
+        self.combo_profile.setCurrentIndex(default_profile_idx)
+        profile_group.addWidget(self.combo_profile)
+        config_layout.addLayout(profile_group, stretch=1)
+
         # Seletor de Faixa de Áudio
         self.track_selector = AudioTrackSelector()
         config_layout.addWidget(self.track_selector, stretch=2)
+
+        config_outer.addLayout(config_layout)
+
+        # Opções acústicas rápidas (DSP)
+        dsp_row = QHBoxLayout()
+        dsp_row.setSpacing(18)
+
+        self.chk_hum_suppression = QCheckBox("Supressão de zumbido mecânico / motor")
+        self.chk_hum_suppression.setChecked(FEATURE_FLAGS.use_mechanical_hum_suppression)
+        self.chk_hum_suppression.setToolTip(
+            "Atenua zumbidos estacionários estreitos (vibradores, motores de carro/trem, ruído elétrico) sem abafar vozes."
+        )
+        dsp_row.addWidget(self.chk_hum_suppression)
+
+        self.chk_vocal_sep = QCheckBox("Separação vocal IA (Demucs)")
+        self.chk_vocal_sep.setChecked(FEATURE_FLAGS.use_vocal_separation)
+        self.chk_vocal_sep.setToolTip(
+            "Isola vozes de música/TV de fundo usando Demucs (requer pacote demucs instalado; mais lento)."
+        )
+        dsp_row.addWidget(self.chk_vocal_sep)
+        dsp_row.addStretch()
+
+        config_outer.addLayout(dsp_row)
 
         layout.addWidget(config_card)
 
@@ -403,9 +447,14 @@ class MainWindow(QMainWindow):
             self.btn_start.setEnabled(False)
 
     def _on_language_changed(self) -> None:
-        """Ao mudar o idioma, re-analisa correspondência com as faixas de áudio."""
+        """Ao mudar o idioma, re-analisa correspondência com as faixas de áudio e ajusta o perfil padrão."""
+        selected_lang = self.combo_lang.currentData() or "en"
+        if hasattr(self, "combo_profile"):
+            target_profile = "jav" if selected_lang == "ja" else "general"
+            idx = self.combo_profile.findData(target_profile)
+            if idx >= 0:
+                self.combo_profile.setCurrentIndex(idx)
         if self.current_media_info and self.current_media_info.audio_tracks:
-            selected_lang = self.combo_lang.currentData() or "en"
             self.track_selector.set_tracks(self.current_media_info.audio_tracks, selected_lang)
 
     def _start_transcription(self) -> None:
@@ -415,6 +464,14 @@ class MainWindow(QMainWindow):
 
         lang_code = self.combo_lang.currentData()
         track_index = self.track_selector.get_selected_track_index()
+        selected_profile = self.combo_profile.currentData() if hasattr(self, "combo_profile") else FEATURE_FLAGS.content_profile
+
+        # Aplicar configurações selecionadas na UI às flags globais
+        FEATURE_FLAGS.content_profile = selected_profile
+        if hasattr(self, "chk_hum_suppression"):
+            FEATURE_FLAGS.use_mechanical_hum_suppression = self.chk_hum_suppression.isChecked()
+        if hasattr(self, "chk_vocal_sep"):
+            FEATURE_FLAGS.use_vocal_separation = self.chk_vocal_sep.isChecked()
 
         self._set_ui_processing_state(is_processing=True)
         self.btn_open_folder.setVisible(False)
@@ -425,6 +482,7 @@ class MainWindow(QMainWindow):
             language_code=lang_code,
             audio_track_index=track_index,
             resume_from_checkpoint=self.resume_requested,
+            content_profile=selected_profile,
             parent=self,
         )
 
@@ -524,6 +582,12 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(not is_processing)
         self.btn_browse.setEnabled(not is_processing)
         self.combo_lang.setEnabled(not is_processing)
+        if hasattr(self, "combo_profile"):
+            self.combo_profile.setEnabled(not is_processing)
+        if hasattr(self, "chk_hum_suppression"):
+            self.chk_hum_suppression.setEnabled(not is_processing)
+        if hasattr(self, "chk_vocal_sep"):
+            self.chk_vocal_sep.setEnabled(not is_processing)
         self.track_selector.setEnabled(not is_processing)
 
         self.btn_pause.setEnabled(is_processing)

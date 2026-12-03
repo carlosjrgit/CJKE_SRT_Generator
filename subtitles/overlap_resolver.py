@@ -55,6 +55,28 @@ class OverlapResolver:
 
                 # 2. Se o segmento atual estiver completamente dentro do anterior
                 if curr.end <= prev.end:
+                    from core.config import FEATURE_FLAGS
+                    prev_txt = prev.final_text.strip()
+                    curr_txt = curr.final_text.strip()
+                    # Se forem falas CLARAMENTE DISTINTAS (sobreposição vocal simultânea de 2 participantes),
+                    # preservar ambas em formato de diálogo multi-falante em vez de descartar o 2º participante.
+                    if (
+                        getattr(FEATURE_FLAGS, "preserve_overlapping_dialogue", False)
+                        and sim < 0.40
+                        and prev_txt
+                        and curr_txt
+                        and curr_txt not in prev_txt
+                        and curr.confidence_score >= 0.45
+                    ):
+                        line_a = prev_txt if prev_txt.startswith("-") else f"- {prev_txt}"
+                        line_b = curr_txt if curr_txt.startswith("-") else f"- {curr_txt}"
+                        merged_text = f"{line_a}\n{line_b}"
+                        prev.reviewed_text = merged_text
+                        logger.debug(
+                            f"[OVERLAP] Sobreposição simultânea de 2 falas preservada em diálogo: '{merged_text}'"
+                        )
+                        continue
+
                     if prev.confidence_score >= curr.confidence_score:
                         continue
                     else:

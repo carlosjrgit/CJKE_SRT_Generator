@@ -38,25 +38,38 @@ class ConfidenceAnalyzer:
         scores: list[float] = []
         weights: list[float] = []
 
+        from core.config import FEATURE_FLAGS
+        is_jav = (language == "ja" and getattr(FEATURE_FLAGS, "is_jav_profile", False))
+
+        # Calibração de pesos por perfil:
+        # No perfil JAV, respiração/sussurros/zumbidos elevam no_speech_prob mesmo em fala real,
+        # enquanto a probabilidade por palavra (word_probs) é o indicador mais fiel de fala articulada.
+        w_logprob = 0.33 if is_jav else 0.35
+        w_no_speech = 0.12 if is_jav else 0.20
+        w_words = 0.40 if is_jav else 0.30
+        w_comp = 0.15
+
         # 1. Métrica: avg_logprob (Normalizado de -2.5..0 para 0.0..1.0)
-        # avg_logprob tipicamente varia de -0.1 (perfeito) a -1.5 (muito ruim)
         logprob = segment.avg_logprob
         logprob_score = max(0.0, min(1.0, math.exp(logprob))) if logprob <= 0 else 1.0
         scores.append(logprob_score)
-        weights.append(0.35)
+        weights.append(w_logprob)
 
-        if logprob < -0.90:
+        low_logprob_cut = -1.08 if is_jav else -0.90
+        mod_logprob_cut = -0.78 if is_jav else -0.65
+        if logprob < low_logprob_cut:
             reasons.append(f"avg_logprob muito baixo ({logprob:.2f})")
-        elif logprob < -0.65:
+        elif logprob < mod_logprob_cut:
             reasons.append(f"avg_logprob moderado ({logprob:.2f})")
 
         # 2. Métrica: no_speech_prob (penalização se o modelo achar que é silêncio)
         no_speech = segment.no_speech_prob
         no_speech_score = max(0.0, 1.0 - no_speech)
         scores.append(no_speech_score)
-        weights.append(0.20)
+        weights.append(w_no_speech)
 
-        if no_speech > 0.45:
+        no_speech_warn = 0.55 if is_jav else 0.45
+        if no_speech > no_speech_warn:
             reasons.append(f"Alta probabilidade de ausência de fala ({no_speech:.2f})")
 
         # 3. Métrica: Probabilidade por Palavra (Word Timings)
@@ -68,9 +81,9 @@ class ConfidenceAnalyzer:
             low_prob_ratio = low_prob_words / len(word_probs)
 
             # Score de palavras ponderando média e mínimo
-            word_metric_score = (mean_word_prob * 0.7) + (min_word_prob * 0.3)
+            word_metric_score = (mean_word_prob * 0.72) + (min_word_prob * 0.28)
             scores.append(word_metric_score)
-            weights.append(0.30)
+            weights.append(w_words)
 
             if low_prob_ratio >= 0.40:
                 reasons.append(f"{low_prob_words}/{len(word_probs)} palavras com confiança < 0.45")
@@ -78,21 +91,23 @@ class ConfidenceAnalyzer:
                 reasons.append(f"Palavra com probabilidade crítica ({min_word_prob:.2f})")
         else:
             scores.append(logprob_score)
-            weights.append(0.30)
+            weights.append(w_words)
 
         # 4. Métrica: Compression Ratio (indica repetição ou compressão anômala)
+        # No perfil JAV, repetições enfáticas curtas ("ダメダメダメ") elevam levemente o compression_ratio
         comp_ratio = segment.compression_ratio
-        if comp_ratio > 2.4:
+        comp_upper = 2.65 if is_jav else 2.4
+        if comp_ratio > comp_upper:
             scores.append(0.20)
-            weights.append(0.15)
+            weights.append(w_comp)
             reasons.append(f"Compression ratio anômalo ({comp_ratio:.2f})")
         elif comp_ratio < 0.60:
             scores.append(0.40)
-            weights.append(0.15)
+            weights.append(w_comp)
             reasons.append(f"Texto excessivamente comprimido ({comp_ratio:.2f})")
         else:
             scores.append(1.0)
-            weights.append(0.15)
+            weights.append(w_comp)
 
         # 5. Penalidades linguísticas específicas (Japonês)
         if language == "ja":

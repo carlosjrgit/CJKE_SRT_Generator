@@ -34,12 +34,23 @@ class TranscriptionCandidateSelector:
 
         valid_scored_candidates: list[tuple[float, TranscriptionSegment]] = []
 
+        from core.config import FEATURE_FLAGS
+        from japanese.jav_profile import is_pure_non_lexical_vocalization, contains_real_lexical_content
+
+        is_jav = (language == "ja" and getattr(FEATURE_FLAGS, "is_jav_profile", False))
+
         for cand in candidates:
             # 1. Filtro rígido de repetição extrema
             is_rep, rep_reason = RepetitionDetector.is_extreme_repetition(cand.final_text)
             if is_rep:
                 logger.debug(f"[CANDIDATE REJEITADO] Loop de repetição detectado em candidato #{cand.id}: '{cand.final_text}' ({rep_reason})")
                 continue
+
+            # 1b. Descartar candidato puramente não-léxico (gemido/respiração pura) se flag desativada
+            if language == "ja" and not FEATURE_FLAGS.include_non_lexical_vocalizations:
+                if is_pure_non_lexical_vocalization(cand.final_text):
+                    logger.debug(f"[CANDIDATE REJEITADO] Vocalização não-léxica pura #{cand.id}: '{cand.final_text}'")
+                    continue
 
             # 2. Filtro de microsegmentos e taxa impossível
             is_phys_valid, phys_reason = MicroSegmentValidator.validate(cand, language=language)
@@ -51,15 +62,22 @@ class TranscriptionCandidateSelector:
             # logprob tipicamente varia de -0.1 (excelente) a -1.5 (muito ruim)
             logprob = cand.avg_logprob
             acoustic_prob = max(0.0, min(1.0, math.exp(logprob))) if logprob <= 0 else 1.0
-            acoustic_weight = acoustic_prob * max(0.0, 1.0 - cand.no_speech_prob)
+            # No perfil JAV, atenua penalidade de no_speech_prob para sussurros/ruído mecânico
+            ns_factor = max(0.20, 1.0 - (cand.no_speech_prob * (0.75 if is_jav else 1.0)))
+            acoustic_weight = acoustic_prob * ns_factor
 
             word_score = 0.8
             if cand.words:
                 w_probs = [w.probability for w in cand.words]
                 word_score = sum(w_probs) / len(w_probs)
 
-            # Score composto dando 70% de peso à evidência acústica
-            score = (acoustic_weight * 0.50) + (word_score * 0.30) + (cand.confidence_score * 0.20)
+            # Score composto mantendo prioridade acústica majoritária (70%+)
+            if is_jav:
+                lexical_bonus = 0.04 if contains_real_lexical_content(cand.final_text) else 0.0
+                score = (acoustic_weight * 0.46) + (word_score * 0.34) + (cand.confidence_score * 0.20) + lexical_bonus
+            else:
+                score = (acoustic_weight * 0.50) + (word_score * 0.30) + (cand.confidence_score * 0.20)
+
             valid_scored_candidates.append((score, cand))
 
         if not valid_scored_candidates:
