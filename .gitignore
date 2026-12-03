@@ -49,6 +49,7 @@ scratch/
 *.ass
 *.jsonl
 *_debug.json
+*_debug_report.json
 *_segments.json
 
 # Segredos, variáveis de ambiente e credenciais

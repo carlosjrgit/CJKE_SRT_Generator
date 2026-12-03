@@ -17,12 +17,20 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QDragEnterEvent, QDropEvent
 
-from core.config import SUPPORTED_LANGUAGES, CONFIG, FEATURE_FLAGS
+from core.config import (
+    SUPPORTED_LANGUAGES,
+    AVAILABLE_ASR_MODELS,
+    DEFAULT_MODEL_BY_LANG,
+    TRANSLATION_PROVIDERS,
+    CONFIG,
+    FEATURE_FLAGS,
+)
 from core.hardware import HardwareDetector, HardwareInfo
 from core.logging_setup import LogEmitter
 from media.probe import MediaAnalyzer, MediaInfo
 from persistence.fingerprint import VideoFingerprint
 from persistence.checkpoint_mgr import CheckpointManager
+from translation.api_translator import TranslationConfig
 from ui.theme import (
     DARK_THEME_QSS, COLOR_ACCENT, COLOR_TEXT_PRIMARY,
     COLOR_TEXT_SECONDARY, COLOR_BORDER_SUBTLE
@@ -148,14 +156,14 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(video_card)
 
-        # 2. Card de Configurações (Idioma, Faixa de Áudio e Perfil Acústico)
+        # 2. Card de Configurações (Idioma, Modelo ASR, Faixa de Áudio e Tradução API)
         config_card = QFrame()
         config_card.setObjectName("card")
         config_outer = QVBoxLayout(config_card)
         config_outer.setSpacing(12)
 
         config_layout = QHBoxLayout()
-        config_layout.setSpacing(20)
+        config_layout.setSpacing(16)
 
         # Seletor de Idioma
         lang_group = QVBoxLayout()
@@ -170,23 +178,21 @@ class MainWindow(QMainWindow):
         lang_group.addWidget(self.combo_lang)
         config_layout.addLayout(lang_group, stretch=1)
 
-        # Seletor de Perfil Acústico / Conteúdo
-        profile_group = QVBoxLayout()
-        lbl_profile = QLabel("PERFIL ACÚSTICO / CONTEÚDO:")
-        lbl_profile.setObjectName("sectionHeader")
-        profile_group.addWidget(lbl_profile)
+        # Seletor de Modelo ASR (Kotoba-Whisper v2.0 / Whisper Large-v3 / Turbo)
+        model_group = QVBoxLayout()
+        lbl_model = QLabel("MODELO ASR (SILERO VAD v6):")
+        lbl_model.setObjectName("sectionHeader")
+        model_group.addWidget(lbl_model)
 
-        self.combo_profile = QComboBox()
-        self.combo_profile.addItem("JAV — Japonês Adulto (Sintonia Fina)", userData="jav")
-        self.combo_profile.addItem("Geral — Padrão CJKE", userData="general")
-        self.combo_profile.setToolTip(
-            "JAV: calibra pesos de confiança, dinâmica sussurro↔grito, filtro de gemidos puros vs. fusão com fala,\n"
-            "hotwords e vocabulário coloquial/explícito, repetições enfáticas e supressão de zumbido mecânico."
+        self.combo_model = QComboBox()
+        for model_id, label in AVAILABLE_ASR_MODELS.items():
+            self.combo_model.addItem(label, userData=model_id)
+        self.combo_model.setToolTip(
+            "Kotoba-Whisper v2.0: especializado em japonês coloquial (padrão para JA).\n"
+            "Large-v3-Turbo / Large-v3: recomendados para Chinês, Coreano e Inglês."
         )
-        default_profile_idx = 0 if FEATURE_FLAGS.is_jav_profile else 1
-        self.combo_profile.setCurrentIndex(default_profile_idx)
-        profile_group.addWidget(self.combo_profile)
-        config_layout.addLayout(profile_group, stretch=1)
+        model_group.addWidget(self.combo_model)
+        config_layout.addLayout(model_group, stretch=2)
 
         # Seletor de Faixa de Áudio
         self.track_selector = AudioTrackSelector()
@@ -194,26 +200,59 @@ class MainWindow(QMainWindow):
 
         config_outer.addLayout(config_layout)
 
-        # Opções acústicas rápidas (DSP)
-        dsp_row = QHBoxLayout()
-        dsp_row.setSpacing(18)
+        # Opções limpas do pipeline v2
+        options_row = QHBoxLayout()
+        options_row.setSpacing(18)
 
-        self.chk_hum_suppression = QCheckBox("Supressão de zumbido mecânico / motor")
-        self.chk_hum_suppression.setChecked(FEATURE_FLAGS.use_mechanical_hum_suppression)
-        self.chk_hum_suppression.setToolTip(
-            "Atenua zumbidos estacionários estreitos (vibradores, motores de carro/trem, ruído elétrico) sem abafar vozes."
-        )
-        dsp_row.addWidget(self.chk_hum_suppression)
-
-        self.chk_vocal_sep = QCheckBox("Separação vocal IA (Demucs)")
+        self.chk_vocal_sep = QCheckBox("Separação vocal IA (Demucs — somente se houver música alta)")
         self.chk_vocal_sep.setChecked(FEATURE_FLAGS.use_vocal_separation)
         self.chk_vocal_sep.setToolTip(
-            "Isola vozes de música/TV de fundo usando Demucs (requer pacote demucs instalado; mais lento)."
+            "Opcional: isola vozes quando há trilha sonora/música muito alta (requer Demucs instalado; mais lento)."
         )
-        dsp_row.addWidget(self.chk_vocal_sep)
-        dsp_row.addStretch()
+        options_row.addWidget(self.chk_vocal_sep)
 
-        config_outer.addLayout(dsp_row)
+        self.chk_translate = QCheckBox("Traduzir para PT-BR via API (Blindada)")
+        self.chk_translate.setChecked(FEATURE_FLAGS.enable_api_translation)
+        self.chk_translate.setToolTip(
+            "Traduz o SRT limpo em lotes JSON validados com bloqueio automático de alucinações."
+        )
+        self.chk_translate.toggled.connect(self._on_translation_toggled)
+        options_row.addWidget(self.chk_translate)
+        options_row.addStretch()
+
+        config_outer.addLayout(options_row)
+
+        # Painel de configuração de API (visível apenas quando tradução estiver marcada)
+        self.translation_panel = QFrame()
+        tr_layout = QHBoxLayout(self.translation_panel)
+        tr_layout.setContentsMargins(0, 4, 0, 0)
+        tr_layout.setSpacing(12)
+
+        self.combo_tr_provider = QComboBox()
+        for pid, pinfo in TRANSLATION_PROVIDERS.items():
+            self.combo_tr_provider.addItem(pinfo["label"], userData=pid)
+        default_prov_idx = self.combo_tr_provider.findData(FEATURE_FLAGS.translation_provider)
+        if default_prov_idx >= 0:
+            self.combo_tr_provider.setCurrentIndex(default_prov_idx)
+        self.combo_tr_provider.currentIndexChanged.connect(self._on_translation_provider_changed)
+        tr_layout.addWidget(self.combo_tr_provider, stretch=2)
+
+        self.txt_tr_model = QLineEdit()
+        self.txt_tr_model.setPlaceholderText("Modelo (ex: google/gemini-2.5-flash)")
+        default_prov = TRANSLATION_PROVIDERS.get(
+            FEATURE_FLAGS.translation_provider, TRANSLATION_PROVIDERS["openrouter"]
+        )
+        self.txt_tr_model.setText(FEATURE_FLAGS.translation_model or default_prov["default_model"])
+        tr_layout.addWidget(self.txt_tr_model, stretch=2)
+
+        self.txt_tr_api_key = QLineEdit()
+        self.txt_tr_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txt_tr_api_key.setPlaceholderText("API Key (ou configure no arquivo .env)")
+        self.txt_tr_api_key.setText(FEATURE_FLAGS.translation_api_key)
+        tr_layout.addWidget(self.txt_tr_api_key, stretch=3)
+
+        self.translation_panel.setVisible(FEATURE_FLAGS.enable_api_translation)
+        config_outer.addWidget(self.translation_panel)
 
         layout.addWidget(config_card)
 
@@ -447,42 +486,77 @@ class MainWindow(QMainWindow):
             self.btn_start.setEnabled(False)
 
     def _on_language_changed(self) -> None:
-        """Ao mudar o idioma, re-analisa correspondência com as faixas de áudio e ajusta o perfil padrão."""
+        """Ao mudar o idioma, seleciona o modelo ASR ideal e re-analisa as faixas de áudio."""
         selected_lang = self.combo_lang.currentData() or "en"
-        if hasattr(self, "combo_profile"):
-            target_profile = "jav" if selected_lang == "ja" else "general"
-            idx = self.combo_profile.findData(target_profile)
+        if hasattr(self, "combo_model"):
+            rec_model = DEFAULT_MODEL_BY_LANG.get(selected_lang, "large-v3-turbo")
+            idx = self.combo_model.findData(rec_model)
             if idx >= 0:
-                self.combo_profile.setCurrentIndex(idx)
+                self.combo_model.setCurrentIndex(idx)
         if self.current_media_info and self.current_media_info.audio_tracks:
             self.track_selector.set_tracks(self.current_media_info.audio_tracks, selected_lang)
 
+    def _on_translation_toggled(self, checked: bool) -> None:
+        if hasattr(self, "translation_panel"):
+            self.translation_panel.setVisible(checked)
+
+    def _on_translation_provider_changed(self) -> None:
+        pid = self.combo_tr_provider.currentData()
+        info = TRANSLATION_PROVIDERS.get(pid)
+        if info and hasattr(self, "txt_tr_model"):
+            self.txt_tr_model.setText(info["default_model"])
+
     def _start_transcription(self) -> None:
-        """Inicia a execução do worker assíncrono."""
+        """Inicia a execução do worker assíncrono v2."""
         if not self.current_media_info:
             return
 
         lang_code = self.combo_lang.currentData()
         track_index = self.track_selector.get_selected_track_index()
-        selected_profile = self.combo_profile.currentData() if hasattr(self, "combo_profile") else FEATURE_FLAGS.content_profile
+        selected_model = (
+            self.combo_model.currentData()
+            if hasattr(self, "combo_model")
+            else DEFAULT_MODEL_BY_LANG.get(lang_code, "large-v3-turbo")
+        )
 
-        # Aplicar configurações selecionadas na UI às flags globais
-        FEATURE_FLAGS.content_profile = selected_profile
-        if hasattr(self, "chk_hum_suppression"):
-            FEATURE_FLAGS.use_mechanical_hum_suppression = self.chk_hum_suppression.isChecked()
+        # Aplicar configurações selecionadas na UI
         if hasattr(self, "chk_vocal_sep"):
             FEATURE_FLAGS.use_vocal_separation = self.chk_vocal_sep.isChecked()
+
+        # Montar configuração de tradução API (somente se marcada)
+        translation_cfg: TranslationConfig | None = None
+        if hasattr(self, "chk_translate") and self.chk_translate.isChecked():
+            api_key = self.txt_tr_api_key.text().strip()
+            if not api_key:
+                QMessageBox.warning(
+                    self,
+                    "Chave de API Necessária",
+                    "Você ativou a tradução via API, mas o campo API Key está vazio.\n\n"
+                    "Informe sua chave (OpenRouter, DeepSeek, Gemini ou OpenAI) ou desmarque a opção "
+                    "para gerar apenas o arquivo SRT no idioma original.",
+                )
+                return
+            translation_cfg = TranslationConfig(
+                provider=self.combo_tr_provider.currentData() or "openrouter",
+                api_key=api_key,
+                base_url=FEATURE_FLAGS.translation_api_base_url,
+                model=self.txt_tr_model.text().strip(),
+                source_lang=lang_code,
+                target_lang=FEATURE_FLAGS.translation_target_lang,
+                batch_size=FEATURE_FLAGS.translation_batch_size,
+            )
 
         self._set_ui_processing_state(is_processing=True)
         self.btn_open_folder.setVisible(False)
 
-        # Criar e iniciar worker
+        # Criar e iniciar worker v2
         self.worker = TranscriptionWorker(
             video_path=self.current_media_info.file_path,
             language_code=lang_code,
             audio_track_index=track_index,
+            model_name=selected_model,
             resume_from_checkpoint=self.resume_requested,
-            content_profile=selected_profile,
+            translation_config=translation_cfg,
             parent=self,
         )
 
@@ -539,16 +613,20 @@ class MainWindow(QMainWindow):
         self.btn_open_folder.setVisible(True)
 
         srt_path = results.get("srt_path", "")
+        translated_srt = results.get("translated_srt_path")
         count = results.get("subtitles_count", 0)
         elapsed = results.get("elapsed_sec", 0.0)
         dur = results.get("duration_sec", 0.0)
+        model_used = results.get("model_name", "").split("/")[-1]
 
         mins = int(elapsed // 60)
         secs = int(elapsed % 60)
 
+        extra_tr = f"\n• Legenda traduzida (PT-BR): {Path(translated_srt).name}" if translated_srt else ""
         msg = (
             f"Legenda gerada com sucesso!\n\n"
-            f"• Arquivo: {Path(srt_path).name}\n"
+            f"• Arquivo original: {Path(srt_path).name}{extra_tr}\n"
+            f"• Modelo ASR: {model_used}\n"
             f"• Total de legendas: {count}\n"
             f"• Duração do vídeo: {ProgressCard._format_sec(dur)}\n"
             f"• Tempo de processamento: {mins}m {secs}s\n"
@@ -582,12 +660,14 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(not is_processing)
         self.btn_browse.setEnabled(not is_processing)
         self.combo_lang.setEnabled(not is_processing)
-        if hasattr(self, "combo_profile"):
-            self.combo_profile.setEnabled(not is_processing)
-        if hasattr(self, "chk_hum_suppression"):
-            self.chk_hum_suppression.setEnabled(not is_processing)
+        if hasattr(self, "combo_model"):
+            self.combo_model.setEnabled(not is_processing)
         if hasattr(self, "chk_vocal_sep"):
             self.chk_vocal_sep.setEnabled(not is_processing)
+        if hasattr(self, "chk_translate"):
+            self.chk_translate.setEnabled(not is_processing)
+        if hasattr(self, "translation_panel"):
+            self.translation_panel.setEnabled(not is_processing)
         self.track_selector.setEnabled(not is_processing)
 
         self.btn_pause.setEnabled(is_processing)

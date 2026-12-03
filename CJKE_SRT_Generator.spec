@@ -81,7 +81,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='CJKE_SRT_Generator-v1.0.0-Windows-x64',
+    name='CJKE_SRT_Generator-v2.0.0-Windows-x64',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

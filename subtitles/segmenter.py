@@ -53,6 +53,19 @@ class SubtitleSegmenter:
                             text=formatted_text
                         ))
                         block_idx += 1
+            elif len(re.sub(r"\s+", "", text) if self.config.is_cjk else text) > (self.config.max_cpl * self.config.max_lines):
+                # Segmento longo sem word_timestamps (ex: Kotoba-Whisper v2.0): dividir por pontuação/morfemas
+                sub_blocks = self._split_text_segment_proportionally(seg, text)
+                for sb in sub_blocks:
+                    formatted_text = self._format_lines(sb["text"])
+                    if formatted_text:
+                        raw_blocks.append(SubtitleBlock(
+                            index=block_idx,
+                            start=sb["start"],
+                            end=sb["end"],
+                            text=formatted_text
+                        ))
+                        block_idx += 1
             else:
                 formatted_text = self._format_lines(text)
                 if formatted_text:
@@ -73,51 +86,158 @@ class SubtitleSegmenter:
         # 3. Pós-processamento: ajustar sobreposições temporais e durações via TimingFixer
         return self._post_process_timing(stitched_blocks)
 
+    # Caracteres que JAMAIS devem iniciar uma nova linha ou novo bloco em japonês
+    _JA_NO_LINE_START = set("?？!！。、,，…・ー〜~っッぁぃぅぇぉァィゥェォゃゅょャュョ")
+
+    @staticmethod
+    def _get_ja_morpheme_boundaries(full_text: str) -> set[int]:
+        """Retorna os índices de fim de morfemas válidos (MeCab/fugashi) para evitar cortes no meio de palavras."""
+        boundaries: set[int] = set()
+        try:
+            from japanese.morphology import JapaneseMorphologyAnalyzer
+            tokens = JapaneseMorphologyAnalyzer.analyze(full_text)
+            pos = 0
+            for tok in tokens:
+                pos += len(tok.surface)
+                boundaries.add(pos)
+        except Exception:
+            pass
+        return boundaries
+
+    def _split_text_segment_proportionally(self, seg: TranscriptionSegment, text: str) -> list[dict]:
+        """
+        Divide segmentos longos sem word_timestamps (ex: Kotoba-Whisper v2.0) em blocos
+        ergonômicos respeitando pontuação e morfemas MeCab, distribuindo timestamps
+        proporcionalmente ao comprimento de cada trecho.
+        """
+        max_block = self.config.max_cpl * self.config.max_lines
+        clean = re.sub(r"\s+", "", text) if self.config.is_cjk else text.strip()
+        if not clean:
+            return []
+
+        if self.config.code == "ja":
+            try:
+                from japanese.morphology import JapaneseMorphologyAnalyzer
+                tokens = [t.surface for t in JapaneseMorphologyAnalyzer.analyze(clean)]
+            except Exception:
+                tokens = list(clean)
+        elif self.config.is_cjk:
+            tokens = list(clean)
+        else:
+            tokens = clean.split()
+
+        chunks: list[str] = []
+        buf: list[str] = []
+        buf_len = 0
+        joiner = "" if self.config.is_cjk else " "
+
+        for i, tok in enumerate(tokens):
+            buf.append(tok)
+            buf_len += len(tok) + (0 if self.config.is_cjk else 1)
+
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+            nxt_forbidden = self.config.code == "ja" and bool(nxt) and nxt[0] in self._JA_NO_LINE_START
+            ends_major = any(tok.endswith(p) for p in self.config.punctuation_marks)
+
+            if (ends_major and buf_len >= int(self.config.max_cpl * 0.6) and not nxt_forbidden) or (
+                buf_len >= max_block and not nxt_forbidden
+            ):
+                chunks.append(joiner.join(buf).strip())
+                buf = []
+                buf_len = 0
+
+        if buf:
+            chunks.append(joiner.join(buf).strip())
+
+        if not chunks:
+            return [{"text": clean, "start": seg.start, "end": seg.end}]
+
+        total_chars = max(1, sum(len(c) for c in chunks))
+        total_dur = max(0.2, seg.end - seg.start)
+        cursor = seg.start
+        result: list[dict] = []
+        for idx, ch in enumerate(chunks):
+            if idx == len(chunks) - 1:
+                en = seg.end
+            else:
+                dur = total_dur * (len(ch) / total_chars)
+                en = min(seg.end, cursor + max(0.25, dur))
+            result.append({"text": ch, "start": cursor, "end": en})
+            cursor = en
+
+        return result
+
     def _split_segment_by_words(self, seg: TranscriptionSegment) -> list[dict]:
-        """Divide um segmento longo em unidades menores usando pontuação e pausas."""
+        """
+        Divide um segmento longo em unidades menores usando pontuação, pausas acústicas
+        e fronteiras morfológicas (MeCab para japonês), impedindo cortes no meio de palavras
+        como '紹|介' ou 'マッサ|ージ' e evitando pontuação órfã no início do bloco seguinte.
+        """
         sub_blocks: list[dict] = []
         words = seg.words
+        max_block_chars = self.config.max_cpl * self.config.max_lines
+
+        # Para japonês, mapear fronteiras reais de palavras via MeCab no texto contínuo
+        ja_boundaries: set[int] = set()
+        if self.config.code == "ja":
+            full_clean = "".join(w.word.strip() for w in words)
+            ja_boundaries = self._get_ja_morpheme_boundaries(full_clean)
 
         curr_words: list[WordTiming] = []
         curr_text_len = 0
+        global_ja_pos = 0
 
         for i, w in enumerate(words):
             word_str = w.word
+            word_clean = word_str.strip()
             curr_words.append(w)
-            curr_text_len += len(word_str)
+            curr_text_len += len(word_clean) if self.config.is_cjk else len(word_str)
+            global_ja_pos += len(word_clean)
 
-            # Verificar se há pontuação forte no final da palavra
-            ends_with_major_punct = any(word_str.rstrip().endswith(p) for p in self.config.punctuation_marks)
-            ends_with_sec_punct = any(word_str.rstrip().endswith(p) for p in self.config.secondary_punctuation)
-            
+            # Verificar próximo token (para nunca quebrar antes de pontuação ou no meio de palavra)
+            next_clean = words[i + 1].word.strip() if (i + 1 < len(words)) else ""
+            next_starts_forbidden = (
+                self.config.code == "ja"
+                and bool(next_clean)
+                and next_clean[0] in self._JA_NO_LINE_START
+            )
+            is_valid_morph_boundary = (
+                (not ja_boundaries)
+                or (global_ja_pos in ja_boundaries)
+                or (i + 1 == len(words))
+            )
+
+            # Verificar se há pontuação forte/secundária no final do token atual
+            ends_with_major_punct = any(word_clean.endswith(p) for p in self.config.punctuation_marks)
+            ends_with_sec_punct = any(word_clean.endswith(p) for p in self.config.secondary_punctuation)
+
             # Verificar pausa acústica com a próxima palavra
             has_acoustic_pause = False
             if i + 1 < len(words):
-                next_word = words[i + 1]
-                pause = next_word.start - w.end
-                if pause >= 0.35:  # Pausa > 350ms
+                pause = words[i + 1].start - w.end
+                if pause >= 0.35:
                     has_acoustic_pause = True
 
-            # Decidir se deve fechar o bloco aqui
+            # Decidir se deve fechar o bloco aqui (respeitando fronteira de palavra/pontuação)
             should_break = False
-            if ends_with_major_punct:
+            if ends_with_major_punct and not next_starts_forbidden:
                 should_break = True
-            elif ends_with_sec_punct and curr_text_len >= self.config.max_cpl:
+            elif ends_with_sec_punct and curr_text_len >= self.config.max_cpl and not next_starts_forbidden:
                 should_break = True
-            elif has_acoustic_pause and curr_text_len >= (self.config.max_cpl * 0.8):
+            elif has_acoustic_pause and curr_text_len >= (self.config.max_cpl * 0.8) and is_valid_morph_boundary and not next_starts_forbidden:
                 should_break = True
-            elif curr_text_len >= (self.config.max_cpl * self.config.max_lines):
+            elif curr_text_len >= max_block_chars and is_valid_morph_boundary and not next_starts_forbidden:
+                should_break = True
+            elif curr_text_len >= (max_block_chars + 6) and not next_starts_forbidden:
+                # Teto de segurança caso haja palavra/sequência muito longa sem fronteira
                 should_break = True
 
             if should_break and curr_words:
                 text_block = self._combine_words_text(curr_words)
-                start_time = curr_words[0].start
-                end_time = curr_words[-1].end
-
                 sub_blocks.append({
                     "text": text_block,
-                    "start": start_time,
-                    "end": end_time
+                    "start": curr_words[0].start,
+                    "end": curr_words[-1].end,
                 })
                 curr_words = []
                 curr_text_len = 0
@@ -125,13 +245,10 @@ class SubtitleSegmenter:
         # Palavras restantes
         if curr_words:
             text_block = self._combine_words_text(curr_words)
-            start_time = curr_words[0].start
-            end_time = curr_words[-1].end
-
             sub_blocks.append({
                 "text": text_block,
-                "start": start_time,
-                "end": end_time
+                "start": curr_words[0].start,
+                "end": curr_words[-1].end,
             })
 
         return sub_blocks
@@ -199,8 +316,7 @@ class SubtitleSegmenter:
         return f"{line1}\n{line2}"
 
     def _wrap_cjk_text(self, text: str) -> str:
-        """Quebra de linha inteligente para Japonês e Chinês respeitando unidades morfológicas."""
-        # Limpar espaços em excesso no CJK
+        """Quebra de linha inteligente para Japonês e Chinês respeitando pontuação e morfemas MeCab."""
         clean_text = re.sub(r"\s+", "", text)
         if len(clean_text) <= self.config.max_cpl:
             return clean_text
@@ -209,12 +325,16 @@ class SubtitleSegmenter:
         best_idx = mid_point
         min_distance = 999999
         found_punct = False
+        soft_limit = self.config.max_cpl + 3  # Margem suave evita cortar palavra quando linha passa 1–3 chars
 
-        # 1. Tentar encontrar pontuação explícita que mantenha ambos os lados dentro de max_cpl
-        for i, char in enumerate(clean_text):
-            if char in ("。", "、", "，", "！", "？", "…", "・", "—"):
+        # 1. Tentar encontrar pontuação explícita (full-width e ASCII ?/!) sem deixar pontuação órfã na linha 2
+        punct_chars = ("。", "、", "，", "！", "？", "?", "!", "…", "・", "—")
+        for i, char in enumerate(clean_text[:-1]):
+            if char in punct_chars:
                 split_at = i + 1
-                if split_at <= self.config.max_cpl and (len(clean_text) - split_at) <= self.config.max_cpl:
+                if clean_text[split_at] in self._JA_NO_LINE_START:
+                    continue
+                if split_at <= soft_limit and (len(clean_text) - split_at) <= soft_limit:
                     dist = abs(split_at - mid_point)
                     if dist < min_distance:
                         min_distance = dist
@@ -222,11 +342,9 @@ class SubtitleSegmenter:
                         found_punct = True
 
         if found_punct:
-            line1 = clean_text[:best_idx]
-            line2 = clean_text[best_idx:]
-            return f"{line1}\n{line2}"
+            return f"{clean_text[:best_idx]}\n{clean_text[best_idx:]}"
 
-        # 2. Análise Morfológica (exclusiva para Japonês): quebrar após partículas ou limites de morfemas
+        # 2. Análise Morfológica (exclusiva para Japonês): quebrar exclusivamente em limites reais de morfemas
         if self.config.code == "ja":
             try:
                 from japanese.morphology import JapaneseMorphologyAnalyzer
@@ -238,27 +356,44 @@ class SubtitleSegmenter:
 
                     for i, tok in enumerate(tokens[:-1]):
                         curr_len += len(tok.surface)
-                        if curr_len <= self.config.max_cpl and (len(clean_text) - curr_len) <= self.config.max_cpl:
+                        nxt_surface = tokens[i + 1].surface
+                        if nxt_surface and nxt_surface[0] in self._JA_NO_LINE_START:
+                            continue
+                        if curr_len <= soft_limit and (len(clean_text) - curr_len) <= soft_limit:
                             dist = abs(curr_len - mid_point)
-                            # Bonificar quebras que ocorrem após partículas (助詞) ou conjunções
+                            # Bonificar quebras após partículas (助詞) ou finais de predicado
                             if tok.is_particle:
                                 dist -= 3
+                            elif tok.surface in ("です", "ます", "けど", "から", "ので", "ね", "よ", "な"):
+                                dist -= 2
+                            if dist < min_morph_dist:
+                                min_morph_dist = dist
+                                best_morph_split = curr_len
+
+                    # Se nenhum corte coube no soft_limit, ainda assim preferir o limite morfológico mais próximo do meio
+                    # em vez de fatiar o meio de uma palavra!
+                    if best_morph_split <= 0:
+                        curr_len = 0
+                        for i, tok in enumerate(tokens[:-1]):
+                            curr_len += len(tok.surface)
+                            nxt_surface = tokens[i + 1].surface
+                            if nxt_surface and nxt_surface[0] in self._JA_NO_LINE_START:
+                                continue
+                            dist = abs(curr_len - mid_point)
                             if dist < min_morph_dist:
                                 min_morph_dist = dist
                                 best_morph_split = curr_len
 
                     if best_morph_split > 0:
-                        line1 = clean_text[:best_morph_split]
-                        line2 = clean_text[best_morph_split:]
-                        return f"{line1}\n{line2}"
+                        return f"{clean_text[:best_morph_split]}\n{clean_text[best_morph_split:]}"
             except Exception:
                 pass
 
-        # 3. Fallback geométrico garantindo corte seguro
+        # 3. Fallback geométrico garantindo que linha 2 não comece com pontuação órfã
         split_idx = min(self.config.max_cpl, max(1, mid_point))
-        line1 = clean_text[:split_idx]
-        line2 = clean_text[split_idx:]
-        return f"{line1}\n{line2}"
+        while split_idx < len(clean_text) - 1 and clean_text[split_idx] in self._JA_NO_LINE_START:
+            split_idx += 1
+        return f"{clean_text[:split_idx]}\n{clean_text[split_idx:]}"
 
     def _stitch_short_blocks(self, blocks: list[SubtitleBlock]) -> list[SubtitleBlock]:
         """

@@ -42,14 +42,12 @@ class AudioExtractor:
             return np.empty(0, dtype=np.float32)
 
         # Fast input seeking com precisão milimétrica de amostra (-accurate_seek)
-        # No perfil JAV: janela rápida de dynaudnorm (150ms) acompanha transições abruptas
-        # entre sussurros e gritos sem esmagar falas baixas, preservando registro grave masculino (>=80Hz).
+        # Arquitetura v2: entrega áudio cru limpo (apenas highpass=80Hz contra DC/sub-rumble),
+        # preservando o SNR original e o detector interno no_speech_prob do Whisper/Kotoba.
+        # dynaudnorm só é aplicado se o usuário explicitamente ativar use_vocal_enhancer.
         from core.config import FEATURE_FLAGS
         if getattr(FEATURE_FLAGS, "use_vocal_enhancer", False):
-            if getattr(FEATURE_FLAGS, "is_jav_profile", False):
-                audio_filter = "highpass=f=80,lowpass=f=7200,dynaudnorm=f=150:g=11:p=0.90:m=12.0:s=12"
-            else:
-                audio_filter = "highpass=f=80,lowpass=f=7500,dynaudnorm=p=0.9:s=15"
+            audio_filter = "highpass=f=80,lowpass=f=7500,dynaudnorm=p=0.9:s=15"
         else:
             audio_filter = "highpass=f=80"
 

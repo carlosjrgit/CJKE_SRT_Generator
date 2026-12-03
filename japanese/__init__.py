@@ -1,8 +1,7 @@
 """
-Módulo de processamento de linguagem natural e validação específica para língua japonesa.
+Módulo de processamento linguístico japonês (MeCab/fugashi e regras de perfil coloquial).
 """
 
-from japanese.morphology import JapaneseMorphologyAnalyzer, MorphemeToken
-from japanese.validator import JapaneseTranscriptValidator
+from japanese.morphology import JapaneseMorphologyAnalyzer, MorphemeToken, KANSAI_MARKERS
 
-__all__ = ["JapaneseMorphologyAnalyzer", "MorphemeToken", "JapaneseTranscriptValidator"]
+__all__ = ["JapaneseMorphologyAnalyzer", "MorphemeToken", "KANSAI_MARKERS"]
