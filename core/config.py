@@ -39,20 +39,25 @@ DEFAULT_MODEL_BY_LANG: dict[str, str] = {
 
 # Provedores suportados para tradução SRT blindada via API
 TRANSLATION_PROVIDERS: dict[str, dict[str, str]] = {
+    "gemini": {
+        "label": "Google Gemini API (AI Studio — chave AQ. / AIza)",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "default_model": "gemini-3.5-flash-lite",
+    },
+    "vertex_ai": {
+        "label": "Google Vertex AI (Cloud com Billing)",
+        "base_url": "https://aiplatform.googleapis.com/v1/publishers/google",
+        "default_model": "gemini-3.5-flash-lite",
+    },
     "openrouter": {
         "label": "OpenRouter (OpenAI-compatible)",
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "google/gemini-2.5-flash",
+        "default_model": "google/gemini-3.5-flash-lite",
     },
     "deepseek": {
         "label": "DeepSeek API",
         "base_url": "https://api.deepseek.com/v1",
         "default_model": "deepseek-chat",
-    },
-    "gemini": {
-        "label": "Google Gemini API (Direta)",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "default_model": "gemini-2.5-flash",
     },
     "openai": {
         "label": "OpenAI / Compatível Customizado",
@@ -162,15 +167,21 @@ class AudioProcessingConfig:
     sample_format: str = "s16le"
     chunk_duration_sec: float = 240.0       # 4 minutos por chunk em streaming
     chunk_overlap_sec: float = 2.0          # 2 segundos de margem de segurança nas bordas
-    # Parâmetros limpos do Silero VAD v6 (ONNX)
-    vad_threshold: float = 0.28             # Sensível a sussurros sem capturar ruído ambiente
-    vad_neg_threshold: float = 0.18         # Histerese para evitar cortar finais de frase suaves
+    # Parâmetros calibrados do Silero VAD v6 (ONNX) — alta sensibilidade a sussurros + anti-deriva LSTM
+    vad_threshold: float = 0.22             # Sensível a cochichos e sussurros sem capturar ruído morto
+    vad_neg_threshold: float = 0.14         # Histerese suave para não cortar finais de frase sussurrados
     min_speech_duration_ms: int = 200       # Preserva falas curtas (うん, はい, 待って, ダメ)
-    min_silence_duration_ms: int = 400      # Separa turnos de diálogo naturalmente
-    speech_pad_ms: int = 280                # Margem nas pontas para ataques consonantais
-    max_speech_duration_s: float = 20.0     # Mantém cada janela abaixo dos 30s do Whisper
-    merge_gap_sec: float = 0.35             # Agrupa micro-rajadas próximas em turnos naturais
-    max_merged_window_sec: float = 18.0     # Limite de duração ao agrupar turnos próximos
+    min_silence_duration_ms: int = 350      # Separa turnos de diálogo naturalmente
+    speech_pad_ms: int = 250                # Margem nas pontas para ataques consonantais
+    max_speech_duration_s: float = 12.0     # Teto ideal para Kotoba-Whisper v2.0 (evita truncamento/gagueira >15s)
+    merge_gap_sec: float = 0.25             # Agrupa micro-rajadas próximas em turnos naturais
+    max_merged_window_sec: float = 11.0     # Mantém janelas curtas com alta precisão temporal
+    # Proteção anti-saturação do LSTM do Silero v6 e ganho local exclusivo da cópia do VAD (ASR recebe áudio cru)
+    vad_lstm_reset_sec: float = 15.0        # Reseta estado (h, c) do LSTM a cada 15s (evita cegueira em chunks longos)
+    vad_lstm_overlap_sec: float = 5.0       # Sobreposição com max-pooling entre sub-janelas do VAD
+    vad_whisper_boost_target_db: float = -24.0  # Alvo RMS suave aplicado APENAS na cópia enviada ao VAD
+    vad_whisper_boost_max_db: float = 10.0      # Ganho máximo (+10 dB) para sussurros sem estourar chiado
+    vad_whisper_boost_floor_db: float = -50.0   # Silêncio real abaixo de -50 dB nunca recebe ganho
 
 
 @dataclass
@@ -209,11 +220,12 @@ class PipelineFeatureFlags:
     # Tradução SRT Blindada via API (opcional)
     enable_api_translation: bool = False
     translation_target_lang: str = "pt-BR"
-    translation_provider: str = _env_get("TRANSLATION_PROVIDER", "openrouter")
+    translation_provider: str = _env_get("TRANSLATION_PROVIDER", "gemini")
     translation_api_base_url: str = _env_get("TRANSLATION_API_BASE_URL", "")
     translation_api_key: str = _env_get("TRANSLATION_API_KEY", "")
     translation_model: str = _env_get("TRANSLATION_MODEL", "")
-    translation_batch_size: int = 25
+    translation_batch_size: int = 45
+    translation_inter_batch_delay_sec: float = 2.0
 
     @property
     def is_jav_profile(self) -> bool:
@@ -224,7 +236,7 @@ class PipelineFeatureFlags:
 class AppConfig:
     """Diretórios e caminhos persistentes do aplicativo."""
     app_name: str = "CJKE_SRT_Generator"
-    app_version: str = "2.0.0"
+    app_version: str = "2.2.0"
 
     @property
     def base_data_dir(self) -> Path:

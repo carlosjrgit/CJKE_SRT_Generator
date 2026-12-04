@@ -17,7 +17,7 @@ from ui.main_window import MainWindow
 def test_app_configuration():
     """Garante que o nome oficial e versão v2 da aplicação estão configurados."""
     assert CONFIG.app_name == "CJKE_SRT_Generator"
-    assert CONFIG.app_version == "2.0.0"
+    assert CONFIG.app_version == "2.2.0"
 
 
 def test_design_tokens():

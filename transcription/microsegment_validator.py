@@ -7,6 +7,12 @@ from japanese.jav_profile import ALL_JAV_LEXICAL_TERMS, EMPHATIC_REPEATABLE_JA_T
 
 logger = logging.getLogger(__name__)
 
+# Interjeições/suspiros mínimos altamente suscetíveis a falso positivo em respirações/gemidos
+# com VAD sensível a sussurros (exigem confiança acústica mais limpa para entrar no SRT)
+BREATHY_FILLER_JA_TOKENS: set[str] = {
+    "あ", "ああ", "あっ", "んっ", "うん", "おん", "はぁ", "ふぅ",
+}
+
 # Respostas conversacionais ultracurtas legítimas em japonês (aizuchi, interjeições, confirmações e vocabulário JAV)
 LEGITIMATE_SHORT_JA_UTTERANCES: set[str] = {
     "うん", "え", "え？", "はい", "何", "何？", "なに", "なに？", "そう",
@@ -50,9 +56,20 @@ class MicroSegmentValidator:
             or (len(stripped_expressive) >= 2 and stripped_expressive in LEGITIMATE_SHORT_JA_UTTERANCES)
         )
         if is_legit_short and language == "ja":
+            # Interjeições puras muito sujeitas a falso positivo em suspiros/respirações (ああ, うん, はぁ):
+            # exigir sinal acústico limpo para não poluir o SRT quando o VAD está sensível a sussurros.
+            if stripped_punct in BREATHY_FILLER_JA_TOKENS or stripped_expressive in BREATHY_FILLER_JA_TOKENS:
+                if (
+                    segment.confidence_score < 0.55
+                    or segment.avg_logprob < -0.60
+                    or segment.no_speech_prob > 0.22
+                ):
+                    return False, RejectionReason.MICRO_SEGMENT
+                return True, None
+
             # Para palavras lexicais de >=2 chars no perfil JAV (sussurradas/ofegantes), tolerar confiança
             # ligeiramente menor (0.38) desde que não haja evidência forte de silêncio.
-            # Para partículas/interjeições de 1 char (ex: "あ"), manter rigor estrito (>= 0.50).
+            # Para partículas/interjeições de 1 char (ex: "え"), manter rigor estrito (>= 0.50).
             if is_jav and len(stripped_expressive) >= 2:
                 min_conf = 0.38
                 max_no_speech = 0.55

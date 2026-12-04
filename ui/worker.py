@@ -6,11 +6,12 @@ Worker assíncrono (QThread) v2 — Pipeline limpo, linear e previsível fora da
 """
 
 from pathlib import Path
+import hashlib
 import logging
 import time
 from PySide6.QtCore import QThread, Signal
 
-from core.config import AUDIO_CONFIG, FEATURE_FLAGS, DEFAULT_MODEL_BY_LANG
+from core.config import AUDIO_CONFIG, CONFIG, FEATURE_FLAGS, DEFAULT_MODEL_BY_LANG
 from core.errors import GeradorSRTError
 from media.probe import MediaAnalyzer, MediaInfo
 from media.audio_extractor import AudioExtractor
@@ -25,6 +26,14 @@ from persistence.checkpoint_mgr import CheckpointManager
 from translation.api_translator import SRTApiTranslator, TranslationConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _build_translation_checkpoint_path(srt_path: Path, target_lang: str) -> Path:
+    """Gera caminho determinístico de checkpoint JSONL para retomada segura da tradução SRT."""
+    stat = srt_path.stat() if srt_path.exists() else None
+    sig = f"{srt_path.resolve()}|{stat.st_size if stat else 0}|{target_lang}"
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+    return CONFIG.jobs_dir / f"translation_{digest}.jsonl"
 
 
 def _format_time_simple(seconds: float) -> str:
@@ -273,17 +282,27 @@ class TranscriptionWorker(QThread):
                         f"Traduzindo via API ({self.translation_config.target_lang}): {done}/{total_b} blocos..."
                     )
 
+                tr_chk_path = _build_translation_checkpoint_path(
+                    srt_output_path, self.translation_config.target_lang
+                )
                 translated_blocks, translation_stats = translator.translate_blocks(
                     subtitle_blocks,
                     progress_callback=_on_tr_progress,
                     cancel_check=lambda: self._is_cancelled,
+                    checkpoint_path=tr_chk_path,
                 )
 
                 if translated_blocks and not self._is_cancelled:
-                    target_suffix = f".{self.translation_config.target_lang}.srt"
-                    tr_path = self.video_path.with_name(f"{self.video_path.stem}{target_suffix}")
+                    tr_path = SRTApiTranslator.build_output_path(
+                        srt_output_path, self.translation_config.target_lang
+                    )
                     final_tr_path = SRTWriter.write(translated_blocks, tr_path, overwrite=True)
                     translated_srt_path = str(final_tr_path)
+                    try:
+                        if tr_chk_path.exists():
+                            tr_chk_path.unlink()
+                    except Exception:
+                        pass
                     logger.info(
                         f"Legenda traduzida salva em {translated_srt_path} "
                         f"(stats={translation_stats})"
@@ -318,3 +337,107 @@ class TranscriptionWorker(QThread):
         except Exception as e:
             logger.exception("Erro inesperado no worker de transcrição.")
             self.error_occurred.emit("Erro inesperado durante o processamento.", str(e))
+
+
+class SRTTranslationWorker(QThread):
+    """
+    Traduz um arquivo .srt já existente via API blindada em thread separada,
+    preservando SEMPRE o .srt original intacto e salvando <nome>.pt-BR.srt ao lado.
+    """
+
+    stage_changed = Signal(str)
+    progress_updated = Signal(float, float, float, float)  # (done_blocks, total_blocks, blocks_per_sec, eta_sec)
+    finished = Signal(dict)
+    error_occurred = Signal(str, str)
+    cancelled = Signal()
+
+    def __init__(
+        self,
+        srt_path: str | Path,
+        translation_config: TranslationConfig,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.srt_path = Path(srt_path).resolve()
+        self.translation_config = translation_config
+        self._is_cancelled = False
+
+    def cancel(self) -> None:
+        self._is_cancelled = True
+
+    def run(self) -> None:
+        start_wall = time.time()
+        try:
+            self.stage_changed.emit(f"Carregando legenda: {self.srt_path.name}...")
+            blocks = SRTApiTranslator.load_srt_blocks(self.srt_path)
+            if not blocks:
+                raise GeradorSRTError(
+                    "Nenhum bloco de legenda válido encontrado no arquivo SRT selecionado."
+                )
+
+            total = len(blocks)
+            self.stage_changed.emit(
+                f"Traduzindo {total} blocos para {self.translation_config.target_lang} via API..."
+            )
+            self.progress_updated.emit(0.0, float(total), 0.0, 0.0)
+
+            translator = SRTApiTranslator(self.translation_config)
+
+            def _on_progress(done: int, total_b: int) -> None:
+                elapsed = max(0.01, time.time() - start_wall)
+                rate = done / elapsed
+                eta = ((total_b - done) / rate) if rate > 0 else 0.0
+                self.stage_changed.emit(
+                    f"Traduzindo via API ({self.translation_config.target_lang}): {done}/{total_b} blocos..."
+                )
+                self.progress_updated.emit(float(done), float(total_b), rate, eta)
+
+            tr_chk_path = _build_translation_checkpoint_path(
+                self.srt_path, self.translation_config.target_lang
+            )
+            translated_blocks, stats = translator.translate_blocks(
+                blocks,
+                progress_callback=_on_progress,
+                cancel_check=lambda: self._is_cancelled,
+                checkpoint_path=tr_chk_path,
+            )
+
+            if self._is_cancelled:
+                self.cancelled.emit()
+                return
+
+            output_path = SRTApiTranslator.build_output_path(
+                self.srt_path, self.translation_config.target_lang
+            )
+            self.stage_changed.emit(f"Gravando legenda traduzida: {output_path.name}...")
+            final_tr_path = SRTWriter.write(translated_blocks, output_path, overwrite=True)
+
+            # Remover checkpoint somente após o arquivo final estar gravado com sucesso
+            try:
+                if tr_chk_path.exists():
+                    tr_chk_path.unlink()
+            except Exception:
+                pass
+
+            elapsed = time.time() - start_wall
+            logger.info(
+                f"[TRADUTOR SRT] Concluído em {elapsed:.1f}s: {self.srt_path.name} -> {final_tr_path.name} (stats={stats})"
+            )
+            self.stage_changed.emit("Tradução concluída.")
+            self.progress_updated.emit(float(total), float(total), 0.0, 0.0)
+
+            self.finished.emit({
+                "original_srt_path": str(self.srt_path),
+                "translated_srt_path": str(final_tr_path),
+                "subtitles_count": len(translated_blocks),
+                "elapsed_sec": elapsed,
+                "translation_stats": stats,
+                "target_lang": self.translation_config.target_lang,
+            })
+
+        except GeradorSRTError as e:
+            logger.error(f"Erro na tradução SRT: {e}")
+            self.error_occurred.emit(e.message, e.details)
+        except Exception as e:
+            logger.exception("Erro inesperado ao traduzir SRT existente.")
+            self.error_occurred.emit("Erro ao traduzir legenda via API.", str(e))

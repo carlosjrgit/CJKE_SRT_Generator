@@ -49,7 +49,7 @@ def test_silero_vad_merges_close_bursts_and_respects_max_window():
 
     with patch("faster_whisper.vad.get_speech_timestamps", return_value=raw_vad_output):
         windows = SileroVADSegmenter.extract_speech_windows(
-            fake_audio, sample_rate=16000, merge_gap_sec=0.35, max_merged_window_sec=18.0
+            fake_audio, sample_rate=16000, merge_gap_sec=0.35, max_merged_window_sec=18.0, lstm_reset_sec=0.0
         )
 
     assert len(windows) == 2
@@ -215,6 +215,169 @@ def test_api_translator_batch_with_surgical_retry_and_fallback():
     assert mock_call.call_count == 2
 
 
+def test_gemini_payload_includes_block_none_safety_and_preserves_original_srt(tmp_path):
+    """
+    Garante que:
+    1. Chamadas à API Gemini enviam safetySettings=BLOCK_NONE;
+    2. load_srt_blocks lê corretamente um SRT existente;
+    3. build_output_path gera <nome>.pt-BR.srt preservando o arquivo original intacto.
+    """
+    srt_orig = tmp_path / "exemplo.srt"
+    srt_orig.write_text(
+        "1\n00:00:00,000 --> 00:00:01,960\nこんばんは\n\n"
+        "2\n00:00:02,000 --> 00:00:04,000\nお願いします\n",
+        encoding="utf-8",
+    )
+
+    loaded = SRTApiTranslator.load_srt_blocks(srt_orig)
+    assert len(loaded) == 2
+    assert loaded[0].text == "こんばんは"
+    assert loaded[1].text == "お願いします"
+
+    out_path = SRTApiTranslator.build_output_path(srt_orig, target_lang="pt-BR")
+    assert out_path.name == "exemplo.pt-BR.srt"
+    assert out_path != srt_orig
+
+    # Verificar payload enviado ao Gemini REST API (com mock do httpx.Client)
+    cfg = TranslationConfig(provider="gemini", api_key="fake-gemini-key", model="gemini-2.5-flash")
+    translator = SRTApiTranslator(cfg)
+
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"translations": {"1": "Boa noite"}}'}]}}]
+    }
+    mock_resp.raise_for_status.return_value = None
+
+    with patch("httpx.Client.post", return_value=mock_resp) as mock_post:
+        raw = translator._call_llm_json("sys", "usr")
+        assert "Boa noite" in raw
+        sent_body = mock_post.call_args.kwargs["json"]
+        assert "safetySettings" in sent_body
+        thresholds = {item["category"]: item["threshold"] for item in sent_body["safetySettings"]}
+        assert thresholds["HARM_CATEGORY_SEXUALLY_EXPLICIT"] == "BLOCK_NONE"
+        assert thresholds["HARM_CATEGORY_HARASSMENT"] == "BLOCK_NONE"
+
+
+def test_api_translator_fail_fast_on_401_and_auto_detects_gemini_key():
+    """Erro 401 aborta imediatamente (sem 400 retries) e chave 'AIza...' redireciona para Gemini."""
+    from core.errors import GeradorSRTError
+
+    cfg_bad = TranslationConfig(provider="openrouter", api_key="sk-or-invalid")
+    translator_bad = SRTApiTranslator(cfg_bad)
+    mock_401 = MagicMock(status_code=401, text='{"error": "Unauthorized"}')
+    blocks = [SubtitleBlock(index=1, start=0.0, end=2.0, text="こんばんは")]
+
+    with patch("httpx.Client.post", return_value=mock_401) as mock_post:
+        with pytest.raises(GeradorSRTError, match="HTTP 401"):
+            translator_bad.translate_blocks(blocks)
+        assert mock_post.call_count == 1  # Falhou na 1ª tentativa, sem ficar em loop!
+
+    # Auto-detecção de chave Gemini (AIza...) mesmo se provider estiver como openrouter
+    cfg_aiza = TranslationConfig(provider="openrouter", api_key="AIzaSyFakeKey123", model="google/gemini-2.5-flash")
+    translator_aiza = SRTApiTranslator(cfg_aiza)
+    mock_ok = MagicMock(status_code=200)
+    mock_ok.json.return_value = {
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"translations": {"1": "Boa noite"}}'}]}}]
+    }
+    mock_ok.raise_for_status.return_value = None
+
+    with patch("httpx.Client.post", return_value=mock_ok) as mock_post:
+        res, _ = translator_aiza.translate_blocks(blocks)
+        assert res[0].text == "Boa noite"
+        called_url = mock_post.call_args.args[0]
+        assert "generativelanguage.googleapis.com" in called_url
+        assert "gemini-2.5-flash:generateContent" in called_url
+
+    # Chave 'AQ.Ab...' do Google AI Studio (formato 2026) usa generativelanguage.googleapis.com por padrão
+    cfg_aq = TranslationConfig(provider="openrouter", api_key="AQ.AbFakeAIStudioKey123", model="google/gemini-2.5-flash")
+    translator_aq = SRTApiTranslator(cfg_aq)
+    with patch("httpx.Client.post", return_value=mock_ok) as mock_post:
+        res, _ = translator_aq.translate_blocks(blocks)
+        assert res[0].text == "Boa noite"
+        called_url = mock_post.call_args.args[0]
+        assert "generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent" in called_url
+
+    # E quando o usuário escolhe explicitamente 'vertex_ai', usa aiplatform.googleapis.com
+    cfg_vtx = TranslationConfig(provider="vertex_ai", api_key="AQ.AbFakeVertexKey123", model="gemini-2.5-flash")
+    translator_vtx = SRTApiTranslator(cfg_vtx)
+    with patch("httpx.Client.post", return_value=mock_ok) as mock_post:
+        res, _ = translator_vtx.translate_blocks(blocks)
+        assert res[0].text == "Boa noite"
+        called_url = mock_post.call_args.args[0]
+        assert "aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent" in called_url
+
+
+def test_translation_resumable_checkpoint_and_safety_binary_split(tmp_path):
+    """
+    Valida as 3 proteções para vídeos longos (4h):
+    1. Checkpoint JSONL retoma exatamente de onde parou sem reenviar blocos já traduzidos;
+    2. Bisseção em bloqueio SAFETY divide o lote ao meio e salva a metade limpa em 1 chamada;
+    3. batch_size padrão = 45 para economizar cota diária.
+    """
+    from translation.api_translator import _SafetyBlockedBatch
+
+    assert FEATURE_FLAGS.translation_batch_size == 45
+
+    # 1. Checkpoint retomável
+    chk = tmp_path / "tr_resume.jsonl"
+    blocks = [
+        SubtitleBlock(index=1, start=0.0, end=2.0, text="こんばんは"),
+        SubtitleBlock(index=2, start=2.1, end=4.0, text="お願いします"),
+        SubtitleBlock(index=3, start=4.1, end=6.0, text="ありがとう"),
+        SubtitleBlock(index=4, start=6.1, end=8.0, text="お疲れ様"),
+    ]
+    cfg = TranslationConfig(provider="gemini", api_key="AQ.AbTest", batch_size=2, inter_batch_delay_sec=0.0)
+    tr = SRTApiTranslator(cfg)
+
+    # Execução 1: traduz lote 1 (blocos 1 e 2) e é cancelada antes do lote 2
+    calls = {"n": 0}
+    def fake_call_run1(sys_p, usr_p):
+        calls["n"] += 1
+        return json.dumps({"translations": {"1": "Boa noite", "2": "Por favor"}})
+
+    with patch.object(tr, "_call_llm_json", side_effect=fake_call_run1):
+        tr.translate_blocks(blocks, cancel_check=lambda: calls["n"] >= 1, checkpoint_path=chk)
+
+    assert chk.exists()
+
+    # Execução 2: retoma do checkpoint e envia APENAS blocos 3 e 4!
+    sent_payloads = []
+    def fake_call_run2(sys_p, usr_p):
+        sent_payloads.append(json.loads(usr_p))
+        return json.dumps({"translations": {"3": "Obrigado", "4": "Bom trabalho"}})
+
+    with patch.object(tr, "_call_llm_json", side_effect=fake_call_run2):
+        final_blocks, stats = tr.translate_blocks(blocks, checkpoint_path=chk)
+
+    assert len(sent_payloads) == 1
+    assert set(sent_payloads[0]["items"].keys()) == {"3", "4"}
+    assert stats["resumed"] == 2
+    assert [b.text for b in final_blocks] == ["Boa noite", "Por favor", "Obrigado", "Bom trabalho"]
+
+    # 2. Bisseção em bloqueio SAFETY (lote de 8 -> bloqueia inteiro -> divide em 4 + 4 -> salva metade limpa!)
+    blocks8 = [SubtitleBlock(index=i, start=float(i), end=float(i + 1), text=f"発話{i}") for i in range(1, 9)]
+    cfg8 = TranslationConfig(provider="gemini", api_key="AQ.AbTest", batch_size=8, inter_batch_delay_sec=0.0)
+    tr8 = SRTApiTranslator(cfg8)
+
+    def fake_safety(sys_p, usr_p):
+        items = json.loads(usr_p)["items"]
+        if len(items) == 8:
+            raise _SafetyBlockedBatch("finishReason=SAFETY")
+        if "6" in items:
+            raise _SafetyBlockedBatch("finishReason=SAFETY")
+        return json.dumps({"translations": {k: f"Fala {k}" for k in items}})
+
+    with patch.object(tr8, "_call_llm_json", side_effect=fake_safety):
+        res8, st8 = tr8.translate_blocks(blocks8)
+
+    assert st8["safety_splits"] == 1
+    assert res8[0].text == "Fala 1"
+    assert res8[3].text == "Fala 4"
+    # Metade bloqueada (5..8) manteve original limpo em fallback sem queimar 4 retries extras!
+    assert st8["retried"] == 0
+    assert st8["fallbacks"] == 4
+
+
 # ==============================================================================
 # 5. FILTROS LIMPOS DE REPETIÇÃO, VOCALIZAÇÃO E SOBREPOSIÇÃO
 # ==============================================================================
@@ -245,6 +408,8 @@ def test_main_window_v2_model_auto_selection_and_translation_panel():
     assert hasattr(window, "chk_vocal_sep")
     assert hasattr(window, "chk_translate")
     assert hasattr(window, "translation_panel")
+    assert hasattr(window, "btn_translate_srt")
+    assert window.btn_translate_srt.isEnabled() is True
 
     # Padrão para Japonês: Kotoba-Whisper v2.0
     assert window.combo_model.currentData() == "kotoba-tech/kotoba-whisper-v2.0-faster"
@@ -265,3 +430,117 @@ def test_main_window_v2_model_auto_selection_and_translation_panel():
     assert window.translation_panel.isHidden() is False
 
     window.close()
+
+
+# ==============================================================================
+# 7. AJUSTES v2.2: VAD ANTI-DERIVA + SUSSURROS, SUSPIROS, ECOS E WRAP PT-BR
+# ==============================================================================
+def test_silero_vad_bounded_gain_and_window_caps():
+    from core.config import AUDIO_CONFIG
+
+    assert AUDIO_CONFIG.vad_threshold == 0.22
+    assert AUDIO_CONFIG.vad_neg_threshold == 0.14
+    assert AUDIO_CONFIG.max_speech_duration_s == 12.0
+    assert AUDIO_CONFIG.max_merged_window_sec == 11.0
+    assert AUDIO_CONFIG.vad_lstm_reset_sec == 15.0
+    assert AUDIO_CONFIG.vad_lstm_overlap_sec == 5.0
+
+    # Silêncio morto (-60 dB) não é amplificado
+    dead_silence = np.full(16000, 0.001, dtype=np.float32)
+    out_sil = SileroVADSegmenter._apply_bounded_vad_gain(dead_silence)
+    assert np.allclose(out_sil, dead_silence)
+
+    # Sussurro (-38 dB) recebe ganho limitado (+10 dB) sem mutar o array original
+    whisper = np.full(16000, 10 ** (-38.0 / 20.0), dtype=np.float32)
+    orig_copy = whisper.copy()
+    boosted = SileroVADSegmenter._apply_bounded_vad_gain(whisper)
+    assert np.allclose(whisper, orig_copy)
+    gain_db = 20.0 * np.log10(float(np.sqrt(np.mean(boosted ** 2))) / float(np.sqrt(np.mean(whisper ** 2))))
+    assert 9.5 <= gain_db <= 10.5
+
+    # Fala alta (-15 dB) permanece intocada
+    loud = np.full(16000, 10 ** (-15.0 / 20.0), dtype=np.float32)
+    out_loud = SileroVADSegmenter._apply_bounded_vad_gain(loud)
+    assert np.allclose(out_loud, loud)
+
+
+def test_microsegment_sigh_guard_and_short_cjk_compression():
+    from transcription.confidence import ConfidenceAnalyzer
+    from transcription.microsegment_validator import MicroSegmentValidator
+
+    # Suspiro fraco ("ああ" com logprob ruim / no_speech alto) deve ser descartado
+    weak_sigh = TranscriptionSegment(
+        id=1, start=10.0, end=11.2, text="ああ",
+        avg_logprob=-0.75, no_speech_prob=0.28, compression_ratio=0.43,
+    )
+    weak_sigh = ConfidenceAnalyzer.evaluate_segment(weak_sigh, language="ja")
+    ok_sigh, _ = MicroSegmentValidator.validate(weak_sigh, language="ja")
+    assert ok_sigh is False
+
+    # Sussurro real com palavra lexical ("気持ちいい") deve ser preservado
+    whisper_word = TranscriptionSegment(
+        id=2, start=20.0, end=21.0, text="気持ちいい",
+        avg_logprob=-0.35, no_speech_prob=0.05, compression_ratio=0.48,
+    )
+    whisper_word = ConfidenceAnalyzer.evaluate_segment(whisper_word, language="ja")
+    ok_word, _ = MicroSegmentValidator.validate(whisper_word, language="ja")
+    assert ok_word is True
+
+    # Japonês curto legítimo ("はい") NÃO deve disparar falso alerta de compressão baixa
+    short_ja = TranscriptionSegment(
+        id=3, start=30.0, end=31.0, text="はい",
+        avg_logprob=-0.20, no_speech_prob=0.05, compression_ratio=0.43,
+    )
+    short_ja = ConfidenceAnalyzer.evaluate_segment(short_ja, language="ja")
+    assert not any("comprimido" in r.lower() for r in short_ja.suspicion_reasons)
+
+
+def test_deduplicator_removes_consecutive_echoes():
+    from subtitles.deduplicator import SegmentDeduplicator
+
+    segs = [
+        TranscriptionSegment(id=1, start=10.0, end=12.0, text="うまく気持ちいい"),
+        TranscriptionSegment(id=2, start=12.3, end=14.0, text="うまく気持ちいい"),
+        TranscriptionSegment(id=3, start=14.3, end=16.0, text="うまく気持ちいい"),
+        TranscriptionSegment(id=4, start=20.0, end=21.0, text="ああ"),
+        TranscriptionSegment(id=5, start=22.0, end=23.0, text="ああ"),
+    ]
+    deduped = SegmentDeduplicator.deduplicate(segs)
+    assert [s.text for s in deduped] == ["うまく気持ちいい", "ああ"]
+
+
+def test_pt_br_balanced_line_wrap_and_turn_breaks():
+    # 1. Linha longa (85 chars) quebrada em 2 linhas equilibradas <= 42 chars
+    long_line = "A verdade é que eu implorei muito, dizendo que era um pedido do fundo do meu coração."
+    wrapped = TranslationGuard.wrap_subtitle_lines(long_line, max_cpl=42, target_lang="pt-BR")
+    lines = wrapped.splitlines()
+    assert len(lines) == 2
+    assert all(len(l) <= 45 for l in lines)
+    assert " ".join(lines) == long_line
+
+    # Linha curta permanece em 1 linha
+    short_line = "Que cara chato pra voltar."
+    assert TranslationGuard.wrap_subtitle_lines(short_line, max_cpl=42, target_lang="pt-BR") == short_line
+
+    # 2. Pausas longas (>= 1.5s) aparecem em turn_breaks_after_long_pause_ids no payload
+    blocks = [
+        SubtitleBlock(index=14, start=383.5, end=385.5, text="これからは真面目にいきますんで"),
+        SubtitleBlock(index=15, start=388.2, end=389.1, text="俺は今"),
+    ]
+    tr = SRTApiTranslator(TranslationConfig(provider="gemini", api_key="AQ.AbTest", inter_batch_delay_sec=0.0))
+    captured = []
+    def fake_llm(sys_p, usr_p):
+        captured.append(json.loads(usr_p))
+        return json.dumps({
+            "translations": {
+                "14": "Vou viver direito daqui pra frente.",
+                "15": "A verdade é que eu implorei muito, dizendo que era um pedido do fundo do meu coração.",
+            }
+        })
+
+    with patch.object(tr, "_call_llm_json", side_effect=fake_llm):
+        res, _ = tr.translate_blocks(blocks)
+
+    assert captured[0].get("turn_breaks_after_long_pause_ids") == ["15"]
+    assert "\n" in res[1].text
+    assert len(res[1].text.splitlines()) == 2

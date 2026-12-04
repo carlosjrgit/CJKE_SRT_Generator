@@ -34,6 +34,9 @@ class SegmentDeduplicator:
         # 1. Ordenar cronologicamente
         sorted_segs = sorted(segments, key=lambda s: (s.start, s.end))
         deduped: list[TranscriptionSegment] = []
+        last_norm_text = ""
+        last_raw_end = -999.0
+        same_streak = 0
 
         for seg in sorted_segs:
             # Filtrar alucinações de repetição cíclica (ex: "Thank you. Thank you. Thank you.")
@@ -41,8 +44,13 @@ class SegmentDeduplicator:
                 logger.warning(f"Alucinação cíclica detectada e descartada em [{seg.start:.1f}s - {seg.end:.1f}s]: '{seg.text}'")
                 continue
 
+            norm_curr = re.sub(r"[\s\.,、。!?！？…\-]+", "", seg.text.lower().strip())
+
             if not deduped:
                 deduped.append(seg)
+                last_norm_text = norm_curr
+                last_raw_end = seg.end
+                same_streak = 1
                 continue
 
             prev = deduped[-1]
@@ -54,12 +62,36 @@ class SegmentDeduplicator:
             # Caso 1: Quase o mesmo timestamp e texto muito similar -> descarte do segundo
             if temporal_overlap > 0.5 and sim >= 0.70:
                 logger.debug(f"Removendo segmento duplicado por overlap em {seg.start:.1f}s (similaridade: {sim:.2f})")
+                last_raw_end = max(last_raw_end, seg.end)
                 continue
 
             # Caso 2: Segmento contido dentro do anterior com texto similar
             if seg.start >= prev.start and seg.end <= prev.end and sim >= 0.50:
                 logger.debug(f"Removendo segmento redundante contido em {seg.start:.1f}s")
+                last_raw_end = max(last_raw_end, seg.end)
                 continue
+
+            # Caso 3: Eco consecutivo idêntico em janelas adjacentes (ex: "うまく気持ちいい" x3 ou "ああ" x2)
+            if norm_curr and norm_curr == last_norm_text:
+                gap_from_last = seg.start - last_raw_end
+                same_streak += 1
+                last_raw_end = max(last_raw_end, seg.end)
+                # Interjeições de 1-2 chars repetidas em sequência próxima (< 2.5s),
+                # eco imediato de frase (>= 4 chars, gap < 0.8s) ou 3ª+ cópia seguida (< 4.0s)
+                if (
+                    (len(norm_curr) <= 2 and gap_from_last < 2.5)
+                    or (len(norm_curr) >= 4 and gap_from_last < 0.8)
+                    or (same_streak >= 3 and gap_from_last < 4.0)
+                ):
+                    logger.debug(
+                        f"Removendo eco consecutivo idêntico em {seg.start:.1f}s "
+                        f"(gap={gap_from_last:.2f}s, repetição #{same_streak}): '{seg.text}'"
+                    )
+                    continue
+            else:
+                last_norm_text = norm_curr
+                last_raw_end = seg.end
+                same_streak = 1
 
             deduped.append(seg)
 

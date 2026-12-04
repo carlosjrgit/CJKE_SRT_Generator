@@ -94,14 +94,17 @@ class ConfidenceAnalyzer:
             weights.append(w_words)
 
         # 4. Métrica: Compression Ratio (indica repetição ou compressão anômala)
-        # No perfil JAV, repetições enfáticas curtas ("ダメダメダメ") elevam levemente o compression_ratio
+        # No perfil JAV, repetições enfáticas curtas ("ダメダメダメ") elevam levemente o compression_ratio.
+        # Textos CJK muito curtos (<= 6 chars, ex: "はい", "うん", "わかった") naturalmente têm
+        # compression_ratio ~0.40–0.55 no gzip e não devem ser penalizados como anômalos.
         comp_ratio = segment.compression_ratio
         comp_upper = 2.65 if is_jav else 2.4
+        flat_len = len(re.sub(r"\s+", "", segment.text or ""))
         if comp_ratio > comp_upper:
             scores.append(0.20)
             weights.append(w_comp)
             reasons.append(f"Compression ratio anômalo ({comp_ratio:.2f})")
-        elif comp_ratio < 0.60:
+        elif comp_ratio < 0.60 and not (language in ("ja", "zh", "ko") and flat_len <= 6):
             scores.append(0.40)
             weights.append(w_comp)
             reasons.append(f"Texto excessivamente comprimido ({comp_ratio:.2f})")

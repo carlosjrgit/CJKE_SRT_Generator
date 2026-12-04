@@ -38,7 +38,7 @@ from ui.theme import (
 from ui.widgets.track_selector import AudioTrackSelector
 from ui.widgets.progress_card import ProgressCard
 from ui.widgets.log_dialog import LogViewerDialog
-from ui.worker import TranscriptionWorker
+from ui.worker import TranscriptionWorker, SRTTranslationWorker
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +61,10 @@ class MainWindow(QMainWindow):
 
         self.current_media_info: MediaInfo | None = None
         self.current_fingerprint: str | None = None
+        self.last_output_dir: Path | None = None
         self.resume_requested = False
         self.worker: TranscriptionWorker | None = None
+        self.translation_worker: SRTTranslationWorker | None = None
         self.log_dialog = LogViewerDialog(self)
 
         # Conectar emissor de log ao diálogo
@@ -238,7 +240,7 @@ class MainWindow(QMainWindow):
         tr_layout.addWidget(self.combo_tr_provider, stretch=2)
 
         self.txt_tr_model = QLineEdit()
-        self.txt_tr_model.setPlaceholderText("Modelo (ex: google/gemini-2.5-flash)")
+        self.txt_tr_model.setPlaceholderText("Modelo (ex: gemini-3.5-flash-lite)")
         default_prov = TRANSLATION_PROVIDERS.get(
             FEATURE_FLAGS.translation_provider, TRANSLATION_PROVIDERS["openrouter"]
         )
@@ -249,6 +251,7 @@ class MainWindow(QMainWindow):
         self.txt_tr_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.txt_tr_api_key.setPlaceholderText("API Key (ou configure no arquivo .env)")
         self.txt_tr_api_key.setText(FEATURE_FLAGS.translation_api_key)
+        self.txt_tr_api_key.textChanged.connect(self._on_api_key_changed)
         tr_layout.addWidget(self.txt_tr_api_key, stretch=3)
 
         self.translation_panel.setVisible(FEATURE_FLAGS.enable_api_translation)
@@ -269,6 +272,14 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_start.clicked.connect(self._start_transcription)
         actions_layout.addWidget(self.btn_start, stretch=3)
+
+        self.btn_translate_srt = QPushButton("Traduzir SRT Existente")
+        self.btn_translate_srt.setFixedHeight(40)
+        self.btn_translate_srt.setToolTip(
+            "Traduz um arquivo .srt já gerado via API blindada, mantendo o original intacto e salvando <nome>.pt-BR.srt."
+        )
+        self.btn_translate_srt.clicked.connect(self._translate_existing_srt)
+        actions_layout.addWidget(self.btn_translate_srt, stretch=2)
 
         self.btn_pause = QPushButton("Pausar")
         self.btn_pause.setFixedHeight(40)
@@ -506,6 +517,18 @@ class MainWindow(QMainWindow):
         if info and hasattr(self, "txt_tr_model"):
             self.txt_tr_model.setText(info["default_model"])
 
+    def _on_api_key_changed(self, text: str) -> None:
+        """Seleciona automaticamente Google Gemini API (AI Studio) ao colar chave 'AQ.' ou 'AIza'."""
+        key = text.strip()
+        if not hasattr(self, "combo_tr_provider"):
+            return
+        if key.startswith("AQ.") or key.startswith("AIza"):
+            cur = self.combo_tr_provider.currentData()
+            if cur not in ("gemini", "vertex_ai"):
+                idx = self.combo_tr_provider.findData("gemini")
+                if idx >= 0:
+                    self.combo_tr_provider.setCurrentIndex(idx)
+
     def _start_transcription(self) -> None:
         """Inicia a execução do worker assíncrono v2."""
         if not self.current_media_info:
@@ -537,13 +560,14 @@ class MainWindow(QMainWindow):
                 )
                 return
             translation_cfg = TranslationConfig(
-                provider=self.combo_tr_provider.currentData() or "openrouter",
+                provider=self.combo_tr_provider.currentData() or "gemini",
                 api_key=api_key,
                 base_url=FEATURE_FLAGS.translation_api_base_url,
                 model=self.txt_tr_model.text().strip(),
                 source_lang=lang_code,
                 target_lang=FEATURE_FLAGS.translation_target_lang,
                 batch_size=FEATURE_FLAGS.translation_batch_size,
+                inter_batch_delay_sec=FEATURE_FLAGS.translation_inter_batch_delay_sec,
             )
 
         self._set_ui_processing_state(is_processing=True)
@@ -569,6 +593,93 @@ class MainWindow(QMainWindow):
 
         self.worker.start()
 
+    def _translate_existing_srt(self) -> None:
+        """Abre um arquivo .srt já gerado e traduz via API blindada preservando o original intacto."""
+        # Exibir painel da API caso ainda esteja recolhido
+        if hasattr(self, "chk_translate") and not self.chk_translate.isChecked():
+            self.chk_translate.setChecked(True)
+
+        api_key = self.txt_tr_api_key.text().strip() if hasattr(self, "txt_tr_api_key") else ""
+        if not api_key:
+            QMessageBox.information(
+                self,
+                "Configurar Chave da API",
+                "Selecione o provedor (ex.: Google Gemini API) e informe sua API Key acima "
+                "(ou configure no arquivo .env), depois clique novamente em 'Traduzir SRT Existente'.",
+            )
+            if hasattr(self, "txt_tr_api_key"):
+                self.txt_tr_api_key.setFocus()
+            return
+
+        start_dir = ""
+        if self.current_media_info:
+            start_dir = str(self.current_media_info.file_path.parent)
+        elif self.last_output_dir:
+            start_dir = str(self.last_output_dir)
+
+        srt_file, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Legenda SRT para Traduzir",
+            start_dir,
+            "Legendas SRT (*.srt);;Todos os Arquivos (*.*)",
+        )
+        if not srt_file:
+            return
+
+        lang_code = self.combo_lang.currentData() or "ja"
+        translation_cfg = TranslationConfig(
+            provider=self.combo_tr_provider.currentData() or "gemini",
+            api_key=api_key,
+            base_url=FEATURE_FLAGS.translation_api_base_url,
+            model=self.txt_tr_model.text().strip(),
+            source_lang=lang_code,
+            target_lang=FEATURE_FLAGS.translation_target_lang,
+            batch_size=FEATURE_FLAGS.translation_batch_size,
+            inter_batch_delay_sec=FEATURE_FLAGS.translation_inter_batch_delay_sec,
+        )
+
+        self.progress_card.reset()
+        self._set_ui_processing_state(is_processing=True, allow_pause=False)
+        self.btn_open_folder.setVisible(False)
+        self.last_output_dir = Path(srt_file).resolve().parent
+
+        self.translation_worker = SRTTranslationWorker(
+            srt_path=srt_file,
+            translation_config=translation_cfg,
+            parent=self,
+        )
+        self.translation_worker.stage_changed.connect(self.progress_card.set_stage)
+        self.translation_worker.progress_updated.connect(self.progress_card.update_progress)
+        self.translation_worker.cancelled.connect(self._on_srt_translation_cancelled)
+        self.translation_worker.finished.connect(self._on_srt_translation_finished)
+        self.translation_worker.error_occurred.connect(self._on_transcription_error)
+        self.translation_worker.start()
+
+    def _on_srt_translation_cancelled(self) -> None:
+        self._set_ui_processing_state(is_processing=False)
+        self.progress_card.set_stage("Tradução cancelada. O arquivo SRT original permanece intacto.")
+
+    def _on_srt_translation_finished(self, results: dict) -> None:
+        self._set_ui_processing_state(is_processing=False)
+        self.btn_open_folder.setVisible(True)
+
+        orig_path = Path(results.get("original_srt_path", ""))
+        tr_path = Path(results.get("translated_srt_path", ""))
+        self.last_output_dir = tr_path.parent
+        count = results.get("subtitles_count", 0)
+        elapsed = results.get("elapsed_sec", 0.0)
+        stats = results.get("translation_stats") or {}
+
+        msg = (
+            f"Tradução concluída com sucesso!\n\n"
+            f"• Original preservado: {orig_path.name}\n"
+            f"• Legenda traduzida: {tr_path.name}\n"
+            f"• Total de blocos: {count} (retries cirúrgicos: {stats.get('retried', 0)}, fallbacks: {stats.get('fallbacks', 0)})\n"
+            f"• Tempo: {elapsed:.1f}s\n"
+            f"• Pasta: {tr_path.parent}"
+        )
+        QMessageBox.information(self, "Tradução Concluída", msg)
+
     def _toggle_pause(self) -> None:
         if not self.worker:
             return
@@ -586,6 +697,12 @@ class MainWindow(QMainWindow):
             self.btn_pause.setText("Pausar")
 
     def _cancel_transcription(self) -> None:
+        if self.translation_worker and self.translation_worker.isRunning():
+            self.progress_card.set_stage("Cancelando tradução...")
+            self.btn_cancel.setEnabled(False)
+            self.translation_worker.cancel()
+            return
+
         if self.worker and self.worker.isRunning():
             reply = QMessageBox.question(
                 self,
@@ -647,8 +764,14 @@ class MainWindow(QMainWindow):
         msg_box.exec()
 
     def _open_output_folder(self) -> None:
-        if self.current_media_info:
-            folder = str(self.current_media_info.file_path.parent)
+        target_dir = None
+        if self.last_output_dir and self.last_output_dir.exists():
+            target_dir = self.last_output_dir
+        elif self.current_media_info:
+            target_dir = self.current_media_info.file_path.parent
+
+        if target_dir:
+            folder = str(target_dir)
             if sys.platform == "win32":
                 os.startfile(folder)
             elif sys.platform == "darwin":
@@ -656,8 +779,10 @@ class MainWindow(QMainWindow):
             else:
                 subprocess.run(["xdg-open", folder])
 
-    def _set_ui_processing_state(self, is_processing: bool) -> None:
-        self.btn_start.setEnabled(not is_processing)
+    def _set_ui_processing_state(self, is_processing: bool, allow_pause: bool = True) -> None:
+        self.btn_start.setEnabled((not is_processing) and (self.current_media_info is not None))
+        if hasattr(self, "btn_translate_srt"):
+            self.btn_translate_srt.setEnabled(not is_processing)
         self.btn_browse.setEnabled(not is_processing)
         self.combo_lang.setEnabled(not is_processing)
         if hasattr(self, "combo_model"):
@@ -670,7 +795,7 @@ class MainWindow(QMainWindow):
             self.translation_panel.setEnabled(not is_processing)
         self.track_selector.setEnabled(not is_processing)
 
-        self.btn_pause.setEnabled(is_processing)
+        self.btn_pause.setEnabled(is_processing and allow_pause)
         self.btn_pause.setText("Pausar")
         self.btn_cancel.setEnabled(is_processing)
 
@@ -687,18 +812,24 @@ class MainWindow(QMainWindow):
                 self._load_video_file(local_path)
 
     def closeEvent(self, event) -> None:
-        """Garante encerramento limpo da thread ao fechar a janela."""
+        """Garante encerramento limpo das threads ao fechar a janela."""
+        active_worker = None
         if self.worker and self.worker.isRunning():
+            active_worker = self.worker
+        elif self.translation_worker and self.translation_worker.isRunning():
+            active_worker = self.translation_worker
+
+        if active_worker is not None:
             reply = QMessageBox.question(
                 self,
                 "Sair do Aplicativo",
-                "Uma transcrição está em andamento. Deseja cancelar e sair?\nO progresso recente será mantido no checkpoint.",
+                "Um processamento está em andamento. Deseja cancelar e sair?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
-                self.worker.cancel()
-                self.worker.wait(3000)
+                active_worker.cancel()
+                active_worker.wait(3000)
                 event.accept()
             else:
                 event.ignore()
