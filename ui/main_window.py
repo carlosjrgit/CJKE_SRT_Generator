@@ -49,8 +49,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{CONFIG.app_name} v{CONFIG.app_version} — Transcrição de Vídeo para Legendas SRT")
-        self.resize(860, 720)
-        self.setMinimumSize(800, 640)
+        self.resize(980, 760)
+        self.setMinimumSize(880, 700)
         self.setStyleSheet(DARK_THEME_QSS)
         self.setAcceptDrops(True)
 
@@ -93,8 +93,8 @@ class MainWindow(QMainWindow):
         lbl_desc.setObjectName("subText")
         title_layout.addWidget(lbl_desc)
 
-        header_layout.addLayout(title_layout)
-        header_layout.addStretch()
+        header_layout.addLayout(title_layout, stretch=1)
+        header_layout.addSpacing(12)
 
         # Badge de Dispositivo (GPU / CPU)
         self.lbl_hw_badge = QLabel("Detectando hardware...")
@@ -174,11 +174,12 @@ class MainWindow(QMainWindow):
         lang_group.addWidget(lbl_lang)
 
         self.combo_lang = QComboBox()
+        self.combo_lang.setMinimumHeight(34)
         for code, name in SUPPORTED_LANGUAGES.items():
             self.combo_lang.addItem(f"{name} ({code.upper()})", userData=code)
         self.combo_lang.currentIndexChanged.connect(self._on_language_changed)
         lang_group.addWidget(self.combo_lang)
-        config_layout.addLayout(lang_group, stretch=1)
+        config_layout.addLayout(lang_group, stretch=2)
 
         # Seletor de Modelo ASR (Kotoba-Whisper v2.0 / Whisper Large-v3 / Turbo)
         model_group = QVBoxLayout()
@@ -187,6 +188,8 @@ class MainWindow(QMainWindow):
         model_group.addWidget(lbl_model)
 
         self.combo_model = QComboBox()
+        self.combo_model.setMinimumHeight(34)
+        self.combo_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for model_id, label in AVAILABLE_ASR_MODELS.items():
             self.combo_model.addItem(label, userData=model_id)
         self.combo_model.setToolTip(
@@ -194,11 +197,11 @@ class MainWindow(QMainWindow):
             "Large-v3-Turbo / Large-v3: recomendados para Chinês, Coreano e Inglês."
         )
         model_group.addWidget(self.combo_model)
-        config_layout.addLayout(model_group, stretch=2)
+        config_layout.addLayout(model_group, stretch=4)
 
         # Seletor de Faixa de Áudio
         self.track_selector = AudioTrackSelector()
-        config_layout.addWidget(self.track_selector, stretch=2)
+        config_layout.addWidget(self.track_selector, stretch=3)
 
         config_outer.addLayout(config_layout)
 
@@ -231,15 +234,19 @@ class MainWindow(QMainWindow):
         tr_layout.setSpacing(12)
 
         self.combo_tr_provider = QComboBox()
+        self.combo_tr_provider.setMinimumHeight(34)
+        self.combo_tr_provider.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_tr_provider.setMinimumWidth(260)
         for pid, pinfo in TRANSLATION_PROVIDERS.items():
             self.combo_tr_provider.addItem(pinfo["label"], userData=pid)
         default_prov_idx = self.combo_tr_provider.findData(FEATURE_FLAGS.translation_provider)
         if default_prov_idx >= 0:
             self.combo_tr_provider.setCurrentIndex(default_prov_idx)
         self.combo_tr_provider.currentIndexChanged.connect(self._on_translation_provider_changed)
-        tr_layout.addWidget(self.combo_tr_provider, stretch=2)
+        tr_layout.addWidget(self.combo_tr_provider, stretch=4)
 
         self.txt_tr_model = QLineEdit()
+        self.txt_tr_model.setMinimumHeight(34)
         self.txt_tr_model.setPlaceholderText("Modelo (ex: gemini-3.5-flash-lite)")
         default_prov = TRANSLATION_PROVIDERS.get(
             FEATURE_FLAGS.translation_provider, TRANSLATION_PROVIDERS["openrouter"]
@@ -248,6 +255,7 @@ class MainWindow(QMainWindow):
         tr_layout.addWidget(self.txt_tr_model, stretch=2)
 
         self.txt_tr_api_key = QLineEdit()
+        self.txt_tr_api_key.setMinimumHeight(34)
         self.txt_tr_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.txt_tr_api_key.setPlaceholderText("API Key (ou configure no arquivo .env)")
         self.txt_tr_api_key.setText(FEATURE_FLAGS.translation_api_key)
@@ -318,18 +326,18 @@ class MainWindow(QMainWindow):
         # Card Principal de Apresentação
         about_card = QFrame()
         about_card.setObjectName("cardElevated")
-        about_card.setMaximumWidth(600)
+        about_card.setMaximumWidth(740)
         about_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
 
         card_layout = QVBoxLayout(about_card)
-        card_layout.setContentsMargins(28, 24, 28, 24)
-        card_layout.setSpacing(14)
+        card_layout.setContentsMargins(24, 18, 24, 18)
+        card_layout.setSpacing(10)
         card_layout.setAlignment(Qt.AlignCenter)
 
         # 1. Moldura do Logo: Fundo branco para garantir 100% de visibilidade da logo preta "CJR DOOM"
         logo_frame = QFrame()
         logo_frame.setObjectName("logoFrame")
-        logo_frame.setFixedSize(190, 190)
+        logo_frame.setFixedSize(164, 164)
         logo_frame_layout = QVBoxLayout(logo_frame)
         logo_frame_layout.setContentsMargins(6, 6, 6, 6)
         logo_frame_layout.setAlignment(Qt.AlignCenter)
@@ -340,7 +348,7 @@ class MainWindow(QMainWindow):
         if logo_path.exists():
             pix = QPixmap(str(logo_path))
             if not pix.isNull():
-                lbl_logo.setPixmap(pix.scaled(176, 176, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                lbl_logo.setPixmap(pix.scaled(150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
             lbl_logo.setText("CJR DOOM")
             lbl_logo.setStyleSheet("color: #000000; font-weight: bold; font-size: 16px;")
@@ -390,17 +398,19 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(lbl_specs_title)
 
         specs_text = (
-            "• Motor ASR: faster-whisper (Large-v3-Turbo / CTranslate2)\n"
-            "• Detecção de Voz: Silero VAD (ONNX Runtime) com SpeechGate\n"
-            "• Aceleração: NVIDIA CUDA (int8_float32 / float16) com Fallback CPU\n"
-            "• Idiomas Otimizados: Japonês (JA), Chinês (ZH), Coreano (KO), Inglês (EN)\n"
-            "• Arquitetura: Streaming em memória (Suporte a vídeos de até 1 TB)"
+            "• Motores ASR: Kotoba-Whisper v2.0 (JA), Whisper Large-v3-Turbo / Large-v3 (CTranslate2)\n"
+            "• Detecção de Voz: Silero VAD v6 (ONNX) anti-deriva LSTM 15s/5s + realce de sussurros\n"
+            "• Segmentação CJKE: Análise morfológica MeCab (fugashi/unidic-lite) sem cortes em palavras\n"
+            "• Tradução Blindada: API Gemini (3.5 Flash-Lite) / OpenRouter / DeepSeek / OpenAI com checkpoint\n"
+            "• Aceleração: NVIDIA CUDA (int8_float32 / float16) com Fallback CPU + Demucs opcional\n"
+            "• Arquitetura: Streaming em memória RAM (Suporte a vídeos gigantes de até 1 TB)"
         )
         lbl_specs = QLabel(specs_text)
         lbl_specs.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #BDBDBD; line-height: 1.6;")
         card_layout.addWidget(lbl_specs)
 
         layout.addWidget(about_card)
+        scroll.setWidget(container)
 
         # Definir layout do scroll
         outer_layout = QVBoxLayout(parent_widget)

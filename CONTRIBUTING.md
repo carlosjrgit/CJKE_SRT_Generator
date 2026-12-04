@@ -17,7 +17,7 @@ Este projeto segue diretrizes rigorosas de engenharia segura (SSDLC) e design sy
 
 1. Clone o repositório:
    ```bash
-   git clone https://github.com/CJRDOOM/CJKE_SRT_Generator.git
+   git clone https://github.com/carlosjrgit/CJKE_SRT_Generator.git
    cd CJKE_SRT_Generator
    ```
 

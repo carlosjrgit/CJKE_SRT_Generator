@@ -29,6 +29,8 @@ class AudioTrackSelector(QWidget):
         layout.addWidget(self.label)
 
         self.combo = QComboBox()
+        self.combo.setMinimumHeight(34)
+        self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         layout.addWidget(self.combo)
 
         self._tracks: list[AudioTrackInfo] = []
